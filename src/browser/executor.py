@@ -125,7 +125,8 @@ class BrowserExecutor:
                 await asyncio.sleep(1.0)
 
             for idx, step_cfg in enumerate(step_configs, start=1):
-                console.print(f"\n[cyan]▶ Bước {idx}:[/cyan] [{step_cfg.action.upper()}] {step_cfg.target or ''} {f'-> \"{step_cfg.value}\"' if step_cfg.value else ''}")
+                val_hint = f'-> "{step_cfg.value}"' if step_cfg.value else ""
+                console.print(f"\n[cyan]▶ Bước {idx}:[/cyan] [{step_cfg.action.upper()}] {step_cfg.target or ''} {val_hint}")
                 
                 action_rec = await self._execute_single_step(page, idx, step_cfg)
                 if action_rec:

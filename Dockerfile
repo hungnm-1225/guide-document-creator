@@ -30,5 +30,5 @@ COPY . .
 # Expose cổng 8888
 EXPOSE 8888
 
-# Lệnh khởi chạy Web Studio
-CMD ["python", "main.py", "web", "--host", "0.0.0.0", "--port", "8888", "--no-open-browser"]
+# Lệnh khởi chạy Web Studio (--no-open thay vì --no-open-browser)
+CMD ["python", "main.py", "web", "--host", "0.0.0.0", "--port", "8888", "--no-open"]
