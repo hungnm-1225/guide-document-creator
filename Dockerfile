@@ -19,10 +19,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Copy dependencies và cài đặt
+# Copy dependencies và cài đặt (ghim playwright đúng version của image để tránh xung đột browser binary)
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir -r requirements.txt && \
+    pip install --no-cache-dir playwright==1.48.0
 
 # Copy toàn bộ mã nguồn
 COPY . .
