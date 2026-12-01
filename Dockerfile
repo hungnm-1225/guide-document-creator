@@ -8,12 +8,12 @@ ENV PYTHONUNBUFFERED=1 \
     VIDEO_THREADS=4 \
     TTS_ENGINE_VI=edge-tts
 
-# Cài đặt FFmpeg và Fonts tiếng Việt / CJK
+# Cài đặt FFmpeg và đầy đủ Fonts tiếng Việt Unicode (DejaVu Sans Bold/Regular + Noto Sans)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    fonts-dejavu \
+    fonts-noto-core \
     fonts-liberation \
-    fonts-noto-cjk \
-    fonts-dejavu-core \
     curl \
     && rm -rf /var/lib/apt/lists/*
 

@@ -148,19 +148,34 @@ class DocumentGenerator:
             run_st.font.size = Pt(12)
             run_st.font.color.rgb = RGBColor(15, 23, 42)
 
-            # Mô tả chi tiết
-            desc_text = step.ai_content.description.vi if lang == "vi" else step.ai_content.description.en
-            dp = doc.add_paragraph()
-            run_dp = dp.add_run(desc_text)
-            run_dp.font.size = Pt(11)
+            # Mô tả chi tiết (tự động tách dòng gạch đầu dòng "- " thành các đoạn thụt lề dễ đọc)
+            desc_text = (step.ai_content.description.vi if lang == "vi" else step.ai_content.description.en) or ""
+            for raw_line in desc_text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                dp = doc.add_paragraph()
+                if line.startswith(("- ", "• ", "* ")):
+                    dp.paragraph_format.left_indent = Inches(0.25)
+                    dp.paragraph_format.space_after = Pt(3)
+                    bullet_run = dp.add_run("• " + line[2:].strip())
+                    bullet_run.font.size = Pt(10.5)
+                else:
+                    dp.paragraph_format.space_after = Pt(4)
+                    run_dp = dp.add_run(line)
+                    run_dp.font.size = Pt(11)
 
-            # Chèn ảnh đã highlight
-            img_path = Path(step.annotated_screenshot_path)
-            if img_path.exists():
+            # Chèn ảnh đã highlight (chuẩn hóa đường dẫn đa nền tảng & căn giữa thực sự trong paragraph)
+            norm_img = Path(str(step.annotated_screenshot_path).replace("\\", "/"))
+            if not norm_img.exists():
+                alt_img = settings.output_dir / "annotated_images" / norm_img.name
+                if alt_img.exists():
+                    norm_img = alt_img
+            if norm_img.exists():
                 try:
                     img_p = doc.add_paragraph()
                     img_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    doc.add_picture(str(img_path), width=Inches(6.2))
+                    img_p.add_run().add_picture(str(norm_img), width=Inches(6.2))
                     # Chú thích ảnh
                     cap_p = doc.add_paragraph()
                     cap_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -226,8 +241,8 @@ class DocumentGenerator:
             lines.append("")
             lines.append(sdesc)
             lines.append("")
-            # Đường dẫn tương đối tới ảnh
-            img_rel = Path(step.annotated_screenshot_path).name
+            # Đường dẫn tương đối tới ảnh (chuẩn hóa dấu gạch chéo Windows/Linux)
+            img_rel = Path(str(step.annotated_screenshot_path).replace("\\", "/")).name
             lines.append(f"![{'Bước' if lang == 'vi' else 'Step'} {step.step_number}](../annotated_images/{img_rel})")
             lines.append("")
             if step.ai_content.tip:

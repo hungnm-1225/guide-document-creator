@@ -48,7 +48,7 @@ echo ""
 echo "👉 [2/6] Cập nhật APT và cài đặt gói hệ thống (Python, FFmpeg, Fonts, LibGL)..."
 sudo apt update -y
 sudo apt install -y python3 python3-pip python3-venv git ffmpeg \
-    libgl1 libglib2.0-0 fonts-liberation fonts-noto-cjk fonts-dejavu-core curl
+    libgl1 libglib2.0-0 fonts-dejavu fonts-noto-core fonts-liberation curl
 
 # 3. KHỞI TẠO VIRTUALENV PYTHON
 echo ""

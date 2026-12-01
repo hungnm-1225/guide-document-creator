@@ -62,6 +62,7 @@ guide-document-creator/
 ├── src/
 │   ├── browser/
 │   │   ├── __init__.py          # Export crawler, executor, autonomous agent, recorder
+│   │   ├── base.py              # Quản lý trình duyệt đa nền tảng, chụp ảnh chống đứt gãy & Sanitization bảo mật
 │   │   ├── crawler.py           # Khảo sát địa hình giao diện thực tế (UI Reconnaissance)
 │   │   ├── executor.py          # Tự động hóa thao tác trình duyệt theo kịch bản (Action Tracker)
 │   │   ├── autonomous.py        # AI Tự động hóa 2 lượt (Pioneer Scout, vượt OpenID SSO, đi sâu ngóc ngách)
@@ -72,7 +73,8 @@ guide-document-creator/
 │   │   └── gemini_client.py     # Multimodal AI (Gemini 3.5 Flash Lite, 3.8 Flash + Smart Offline Sanitized Fallback)
 │   ├── visual/
 │   │   ├── __init__.py          # Export VisualAnnotator
-│   │   └── annotator.py         # OpenCV & Pillow: Spotlight, Bounding Box viền đỏ bo tròn, Huy hiệu số bước, Con trỏ chuột
+│   │   ├── fonts.py             # Bộ nạp Font Unicode đa nền tảng (Windows, Linux/Docker, macOS) & ngắt dòng tự động
+│   │   └── annotator.py         # Pillow/NumPy: Spotlight, Bounding Box viền đỏ bo tròn, Huy hiệu số bước, Con trỏ chuột
 │   ├── generators/
 │   │   ├── __init__.py          # Export DocumentGenerator, SlideGenerator, VideoGenerator
 │   │   ├── docx_gen.py          # Bộ sinh tài liệu Word DOCX chuẩn mực & Markdown
@@ -97,6 +99,10 @@ guide-document-creator/
 │   ├── slides/                  # File PowerPoint (.pptx) 16:9
 │   └── videos/                  # Video hướng dẫn thuyết minh hoàn chỉnh (.mp4)
 ├── main.py                      # Điểm khởi chạy CLI và Web Studio chính của dự án
+├── Dockerfile                   # Đóng gói Docker Container (Microsoft Playwright + FFmpeg + Unicode Fonts)
+├── docker-compose.yml           # Triển khai dịch vụ Web Studio trên cổng 8888
+├── sync_server.bat              # Bảng điều khiển 1-click đồng bộ và vận hành Server Ubuntu qua SSH/Tailscale
+├── sync_server.py               # Nhân điều khiển đồng bộ mã nguồn, Docker & giám sát tài nguyên Server
 ├── requirements.txt             # Danh sách toàn bộ thư viện dependencies Python
 ├── .env                         # Tệp lưu cấu hình và Gemini API Key cục bộ (được gitignore an toàn)
 ├── .env.example                 # Mẫu cấu hình môi trường ban đầu

@@ -15,6 +15,7 @@ from pptx.util import Inches, Pt
 from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.enum.shapes import MSO_SHAPE
+from PIL import Image
 
 from config.settings import settings
 from src.ai.schemas import GuideBook, ProcessedStep
@@ -161,15 +162,43 @@ class SlideGenerator:
         p_sum.font.size = Pt(15)
         p_sum.font.color.rgb = RGBColor(51, 65, 85)
 
-        # CỘT PHẢI (RIGHT COLUMN): Hình ảnh chụp màn hình lớn chiếm trung tâm (X: 5.0 -> 12.8 inches)
-        img_path = Path(step.annotated_screenshot_path)
-        if img_path.exists():
+        # Mẹo sử dụng ngắn ở góc trái dưới nếu có
+        if step.ai_content.tip:
+            tip_txt = step.ai_content.tip.vi if lang == "vi" else step.ai_content.tip.en
+            if tip_txt and "viền đỏ" not in tip_txt.lower() and "red highlight" not in tip_txt.lower():
+                tip_box = slide.shapes.add_textbox(Inches(0.8), Inches(5.7), Inches(4.0), Inches(1.1))
+                tf_tip = tip_box.text_frame
+                tf_tip.word_wrap = True
+                p_tip = tf_tip.paragraphs[0]
+                p_tip.text = f"💡 {tip_txt}"
+                p_tip.font.name = "Arial"
+                p_tip.font.size = Pt(11.5)
+                p_tip.font.italic = True
+                p_tip.font.color.rgb = RGBColor(180, 83, 9)
+
+        # CỘT PHẢI (RIGHT COLUMN): Hình ảnh chụp màn hình lớn tự động co vừa khung (không bao giờ tràn đáy slide)
+        norm_img = Path(str(step.annotated_screenshot_path).replace("\\", "/"))
+        if not norm_img.exists():
+            alt_img = settings.output_dir / "annotated_images" / norm_img.name
+            if alt_img.exists():
+                norm_img = alt_img
+
+        if norm_img.exists():
             try:
-                # Kích thước ảnh: Chiều rộng ~7.5 inches, tự tính chiều cao tương ứng
-                img_left = Inches(5.1)
-                img_top = Inches(0.8)
-                img_width = Inches(7.5)
-                slide.shapes.add_picture(str(img_path), img_left, img_top, width=img_width)
+                max_w_in, max_h_in = 7.6, 5.9
+                with Image.open(norm_img) as im:
+                    iw, ih = im.size
+                aspect = iw / max(1, ih)
+                if max_w_in / aspect <= max_h_in:
+                    disp_w = max_w_in
+                    disp_h = max_w_in / aspect
+                else:
+                    disp_h = max_h_in
+                    disp_w = max_h_in * aspect
+
+                img_left = Inches(5.05 + (max_w_in - disp_w) / 2)
+                img_top = Inches(0.8 + (max_h_in - disp_h) / 2)
+                slide.shapes.add_picture(str(norm_img), img_left, img_top, width=Inches(disp_w), height=Inches(disp_h))
             except Exception as e:
                 err_box = slide.shapes.add_textbox(Inches(5.1), Inches(3.0), Inches(6.0), Inches(1.0))
                 err_box.text_frame.text = f"[Ảnh không thể hiển thị: {e}]"

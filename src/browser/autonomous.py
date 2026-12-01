@@ -1,19 +1,19 @@
 """
-Autonomous Flow Agent — Kiến trúc 2 lượt
+Autonomous Flow Agent — Kiến trúc 2 lượt (Two-Pass Architecture)
 
 LƯỢT 1 · TRINH SÁT (pioneer_scout)
-  1. Đăng nhập (hỗ trợ OpenID SSO liên miền).
-  2. Xác định khu vực menu mà người dùng yêu cầu (trái / trên / phải).
-  3. ĐI THỰC TẾ từng mục: bấm mở, phát hiện menu cha (xổ menu con) và vào từng menu con,
-     đọc nội dung thật của từng trang (tiêu đề, khối, cột, nút, số liệu).
-  4. Gửi bản đồ + Mục tiêu + Ghi chú cho AI để lập KỊCH BẢN (FlowPlan).
+  1. Đăng nhập (hỗ trợ cả form trực tiếp lẫn OpenID SSO liên miền 1 bước & 2 bước).
+  2. Nhận diện phạm vi mục tiêu: nếu người dùng chỉ yêu cầu hướng dẫn đăng nhập, dừng ngay ở màn hình đích;
+     nếu yêu cầu khám phá tính năng, đi thực tế từng mục menu & menu con, đọc nội dung thật của trang.
+  3. Gửi bản đồ + Mục tiêu + Ghi chú cho AI để lập KỊCH BẢN (FlowPlan).
 
 LƯỢT 2 · VIẾT HƯỚNG DẪN (execute_autonomous_guide)
-  Bám theo Kịch bản: click -> chụp ảnh (có toạ độ) -> mở màn hình -> chụp + đọc nội dung,
+  Bám theo Kịch bản: click -> chụp ảnh (tọa độ chuẩn viewport) -> mở màn hình -> chụp + đọc nội dung,
   gắn mục đích & ý cần thuyết minh của từng bước để bước sinh nội dung có đủ thông tin.
 """
 import asyncio
-import hashlib
+import inspect
+import re
 import time
 from typing import Optional, List, Dict, Any, Callable, Awaitable
 
@@ -22,6 +22,7 @@ from rich.console import Console
 
 from config.settings import settings
 from src.ai.schemas import RecordedAction, BoundingBox, SiteKnowledgeMap, FeatureModule, FlowPlan, FlowStep
+from src.browser.base import launch_browser, safe_screenshot
 
 console = Console()
 
@@ -60,7 +61,6 @@ COLLECT_NAV_JS = r"""
     const key = text.toLowerCase();
     const prev = byKey.get(key);
     if (prev) {
-      // Ưu tiên phần tử sâu hơn (bbox gọn hơn) nếu nằm bên trong phần tử trước
       if (prev.el.contains(el)) prev.el = el;
       continue;
     }
@@ -78,7 +78,11 @@ COLLECT_NAV_JS = r"""
                    !!el.closest('.active, .Mui-selected, [aria-current="page"]');
     return {
       i, text: e.text, region: e.reg, href: el.getAttribute('href'),
-      x: Math.round(r.left), y: Math.round(r.top + window.scrollY), w: Math.round(r.width), h: Math.round(r.height),
+      x: Math.round(r.left),
+      vy: Math.round(r.top),
+      y: Math.round(r.top + window.scrollY),
+      w: Math.round(r.width),
+      h: Math.round(r.height),
       expanded: el.getAttribute('aria-expanded'), active
     };
   });
@@ -168,6 +172,38 @@ def _no_deep_open(name: str) -> bool:
     return any(w in low for w in NO_DEEP_OPEN_WORDS)
 
 
+def _is_login_only_scope(goal: str, user_notes: Optional[str]) -> bool:
+    """
+    Phát hiện trường hợp người dùng CHỈ yêu cầu hướng dẫn đăng nhập mà không cần quét sâu toàn bộ menu sau đăng nhập.
+    Ví dụ: Goal = "Đăng nhập hệ thống", Notes = "Chỉ cần hướng dẫn học sinh đăng nhập vào hệ thống là xong".
+    """
+    combined = f"{goal or ''} {user_notes or ''}".lower().strip()
+    if not combined:
+        return False
+
+    has_auth_kw = any(k in combined for k in ("đăng nhập", "login", "log in", "sign in", "xác thực"))
+    if not has_auth_kw:
+        return False
+
+    explore_kws = (
+        "menu", "khóa học", "course", "chức năng", "mục", "tab", "sidebar",
+        "tìm kiếm", "search", "bài giảng", "cài đặt", "setting", "quản lý", "xem danh sách", "khám phá"
+    )
+    if any(k in combined for k in explore_kws):
+        return False
+
+    strict_stop_kws = ("chỉ cần", "chỉ hướng dẫn", "là xong", "đến khi đăng nhập", "login only", "just login", "just sign in")
+    if any(k in combined for k in strict_stop_kws):
+        return True
+
+    # Nếu không có ghi chú bổ sung và mục tiêu ngắn gọn chỉ nói về đăng nhập
+    cleaned_goal = re.sub(r"\s+", " ", (goal or "").lower()).strip()
+    if not (user_notes or "").strip() and len(cleaned_goal.split()) <= 8:
+        return True
+
+    return False
+
+
 class AutonomousFlowAgent:
     """Agent tự động đăng nhập, trinh sát và ghi hình hướng dẫn theo Kịch bản"""
 
@@ -181,36 +217,11 @@ class AutonomousFlowAgent:
     # ==================================================================
     # Tiện ích trình duyệt
     # ==================================================================
-    async def _safe_screenshot(self, page: Page, path: str, max_retries: int = 4, delay: float = 1.0) -> bool:
-        """Chụp ảnh an toàn, thử lại khi trang đang chuyển hướng"""
-        for attempt in range(max_retries):
-            try:
-                if page.is_closed():
-                    return False
-                await page.screenshot(path=path, timeout=6000)
-                return True
-            except Exception:
-                try:
-                    await page.wait_for_load_state("domcontentloaded", timeout=4000)
-                except Exception:
-                    pass
-                await asyncio.sleep(delay * (attempt + 1))
-        console.print(f"[red]⚠️ Không chụp được ảnh: {path}[/red]")
-        return False
+    async def _safe_screenshot(self, page: Page, path: str, max_retries: int = 4, delay: float = 0.8) -> bool:
+        return await safe_screenshot(page, path, max_retries=max_retries, delay=delay)
 
     async def _launch_browser(self, p) -> Browser:
-        for ch in ["msedge", "chrome", None]:
-            try:
-                kwargs = {
-                    "headless": self.headless,
-                    "args": ["--no-sandbox", "--disable-dev-shm-usage"]
-                }
-                if ch:
-                    kwargs["channel"] = ch
-                return await p.chromium.launch(**kwargs)
-            except Exception:
-                continue
-        raise RuntimeError("Không thể khởi động trình duyệt.")
+        return await launch_browser(p, headless=self.headless)
 
     async def _settle(self, page: Page, extra: float = 1.0):
         try:
@@ -226,7 +237,7 @@ class AutonomousFlowAgent:
     async def _bbox_of(self, handle) -> Optional[BoundingBox]:
         try:
             b = await handle.bounding_box()
-            if b:
+            if b and b["width"] > 0 and b["height"] > 0:
                 return BoundingBox(x=b["x"], y=b["y"], w=b["width"], h=min(b["height"], 260.0))
         except Exception:
             pass
@@ -296,7 +307,7 @@ class AutonomousFlowAgent:
 
     async def _open_path(self, page: Page, path: List[str], region: Optional[str], dashboard_url: Optional[str], retry: bool = True) -> bool:
         """
-        Mở lần lượt các phần tử trong path (trừ phần tử cuối nếu chỉ cần chuẩn bị).
+        Mở lần lượt các phần tử trong path.
         Không bấm lại menu cha nếu menu con kế tiếp đã hiển thị (tránh thu gọn menu).
         """
         for idx, part in enumerate(path):
@@ -342,34 +353,70 @@ class AutonomousFlowAgent:
         return "top" if counts.get("top", 0) >= 2 else max(counts, key=counts.get, default="left")
 
     # ==================================================================
-    # Đăng nhập (dùng chung cho 2 lượt)
+    # Đăng nhập thông minh (hỗ trợ cả SSO 1 bước & SSO 2 bước)
     # ==================================================================
-    async def _login_flow(self, page: Page, creds: Dict[str, str], snap: Optional[Callable[..., Awaitable[None]]] = None):
+    async def _login_flow(
+        self,
+        page: Page,
+        creds: Dict[str, str],
+        snap: Optional[Callable[..., Awaitable[None]]] = None,
+    ) -> Optional[str]:
         username = creds.get("username") or creds.get("email") or ""
         password = creds.get("password") or ""
-        if not username:
-            return
+        if not username and not password:
+            return None
 
-        login_link = await self._find_login_trigger(page)
-        if login_link:
-            text = ((await login_link.inner_text()) or "").strip() or "Log in"
-            if snap:
-                await snap("click", "auth", "login-trigger", f"Nút {text}", await self._bbox_of(login_link))
-            await login_link.click()
-            await self._settle(page, 1.5)
+        initial_host = _host(page.url)
+
+        # Chỉ bấm nút mở cổng đăng nhập nếu trên trang hiện tại chưa hiển thị sẵn ô nhập tài khoản/mật khẩu
+        existing_pass = await self._find_password_input(page)
+        existing_user = await self._find_input(page, ["username", "email", "login", "user"]) if existing_pass else None
+
+        if not existing_pass and not existing_user:
+            login_link = await self._find_login_trigger(page)
+            if login_link:
+                text = ((await login_link.inner_text()) or "").strip() or "Log in"
+                if snap:
+                    await snap("click", "auth", "login-trigger", f"Nút {text}", await self._bbox_of(login_link))
+                await login_link.click()
+                await self._settle(page, 1.5)
 
         sso_host = _host(page.url)
-        user_input = await self._find_input(page, ["username", "email", "login", "user"])
-        if user_input:
+        detected_sso_domain = sso_host if sso_host and sso_host != initial_host else None
+
+        user_input = await self._find_input(page, ["username", "email", "login", "user", "identifier"])
+        if user_input and username:
             if snap:
-                await snap("fill", "auth", "input[name='username']", "Tên tài khoản hoặc Email", await self._bbox_of(user_input), input_value="[REDACTED_USERNAME]")
+                await snap(
+                    "fill", "auth", "input[name='username']",
+                    "Tên tài khoản hoặc Email", await self._bbox_of(user_input),
+                    input_value="[REDACTED_USERNAME]",
+                )
             await user_input.fill(username)
             await asyncio.sleep(0.4)
 
-        pass_input = await page.query_selector("input[type='password'], input[name='password']")
-        if pass_input:
+        pass_input = await self._find_password_input(page)
+
+        # Hỗ trợ SSO 2 bước (nhập Username -> bấm Next / Tiếp tục -> mới hiện ô Password)
+        if not pass_input and user_input and password:
+            next_btn = await self._find_next_or_submit_button(page)
+            if next_btn:
+                if snap:
+                    await snap("click", "auth", "button[type='submit']", "Nút Tiếp tục", await self._bbox_of(next_btn))
+                try:
+                    await next_btn.click()
+                    await self._settle(page, 1.2)
+                except Exception:
+                    pass
+                pass_input = await self._find_password_input(page)
+
+        if pass_input and password:
             if snap:
-                await snap("fill", "auth", "input[type='password']", "Mật khẩu", await self._bbox_of(pass_input), input_value="[REDACTED_PASSWORD]")
+                await snap(
+                    "fill", "auth", "input[type='password']",
+                    "Mật khẩu", await self._bbox_of(pass_input),
+                    input_value="[REDACTED_PASSWORD]",
+                )
             await pass_input.fill(password)
             await asyncio.sleep(0.4)
 
@@ -379,14 +426,17 @@ class AutonomousFlowAgent:
                 await snap("click", "auth", "button[type='submit']", "Nút đăng nhập", await self._bbox_of(submit_btn))
             try:
                 await submit_btn.click()
-                try:
-                    await page.wait_for_url(lambda u: sso_host not in u, timeout=20000)
-                    console.print(f"   ✔️ Đăng nhập xong, đang ở: [green]{page.url}[/green]")
-                except Exception:
-                    pass
+                if sso_host:
+                    try:
+                        await page.wait_for_url(lambda u: sso_host not in u, timeout=18000)
+                        console.print(f"   ✔️ Đăng nhập SSO thành công, đang ở: [green]{page.url}[/green]")
+                    except Exception:
+                        pass
             except Exception as e:
                 console.print(f"[yellow]⚠️ Lỗi bấm đăng nhập: {e}[/yellow]")
             await self._settle(page, 2.0)
+
+        return detected_sso_domain
 
     # ==================================================================
     # LƯỢT 1 · TRINH SÁT
@@ -399,8 +449,12 @@ class AutonomousFlowAgent:
         user_notes: Optional[str] = None,
         run_tag: str = "",
         analyzer=None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> SiteKnowledgeMap:
         console.print(f"[bold cyan]🧭 [Lượt 1 · Trinh Sát][/bold cyan] Bắt đầu tại: [underline]{url}[/underline]")
+        if on_progress:
+            on_progress(f"Lượt 1 (Trinh sát): Đang mở trang {url}...")
+
         recon_dir = settings.output_dir / "recon"
         recon_dir.mkdir(parents=True, exist_ok=True)
         tag = run_tag or str(int(time.time()))
@@ -415,10 +469,14 @@ class AutonomousFlowAgent:
             landing_img = str(recon_dir / f"{tag}_landing.png")
             await self._safe_screenshot(page, landing_img)
 
-            await self._login_flow(page, credentials or {})
-            sso_domain = None
+            if credentials and on_progress:
+                on_progress("Lượt 1 (Trinh sát): Đang kiểm tra & vượt cổng đăng nhập OpenID SSO...")
+            sso_domain = await self._login_flow(page, credentials or {})
 
-            k_map = await self._build_knowledge_map(page, url, landing_title, goal, user_notes, analyzer)
+            k_map = await self._build_knowledge_map(
+                page, url, landing_title, goal, user_notes,
+                analyzer=analyzer, on_progress=on_progress,
+            )
             k_map.sso_domain = sso_domain
             k_map.landing_screenshot_path = landing_img
             dash_img = str(recon_dir / f"{tag}_dashboard.png")
@@ -433,9 +491,16 @@ class AutonomousFlowAgent:
         return k_map
 
     async def _build_knowledge_map(
-        self, page: Page, url: str, landing_title: str, goal: str, user_notes: Optional[str], analyzer=None
+        self,
+        page: Page,
+        url: str,
+        landing_title: str,
+        goal: str,
+        user_notes: Optional[str],
+        analyzer=None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> SiteKnowledgeMap:
-        """Đứng tại trang sau đăng nhập: đi thực tế từng mục menu, đọc nội dung, rồi nhờ AI lập Kịch bản"""
+        """Đứng tại trang sau đăng nhập: kiểm tra phạm vi mục tiêu, đi thực tế menu cần thiết, rồi nhờ AI lập Kịch bản"""
         dashboard_url = page.url
         dashboard_title = await page.title() or ""
 
@@ -447,6 +512,38 @@ class AutonomousFlowAgent:
         landing = await self._detect_landing(page, region)
         bounds = await self._content_bounds(page, region)
         dash_digest = await self._digest(page, bounds)
+
+        # Kiểm tra nếu mục tiêu CHỈ yêu cầu hướng dẫn đăng nhập -> dừng trinh sát sâu để tiết kiệm tối đa thời gian
+        if _is_login_only_scope(goal, user_notes):
+            console.print("[green]🎯 Phát hiện mục tiêu chỉ yêu cầu hướng dẫn Đăng nhập — bỏ qua quét sâu menu phụ![/green]")
+            if on_progress:
+                on_progress("Lượt 1 (Trinh sát): Đã xác nhận trang đích sau đăng nhập, hoàn tất kịch bản tinh gọn.")
+            login_plan = FlowPlan(
+                guide_title=None,
+                overview=None,
+                steps=[
+                    FlowStep(
+                        click_path=[],
+                        kind="view_current",
+                        title_hint=landing,
+                        purpose=f"Xác nhận đăng nhập thành công và quan sát giao diện trang chủ '{landing}'.",
+                        talking_points=dash_digest.get("actions", [])[:4],
+                    )
+                ],
+                planned_by_ai=True,
+            )
+            return SiteKnowledgeMap(
+                landing_url=url,
+                landing_title=landing_title,
+                dashboard_url=dashboard_url,
+                dashboard_title=dashboard_title,
+                default_landing_module=landing,
+                discovered_features=[],
+                explored_region=region,
+                dashboard_content=dash_digest.get("text"),
+                flow_plan=login_plan,
+            )
+
         console.print(f"📍 Khu vực menu trinh sát: [bold]{region}[/bold] · Trang hạ cánh: [bold]{landing}[/bold] · Số mục: {counts}")
 
         top_items = (await self._collect_nav(page, region))[: self.max_top_items]
@@ -454,8 +551,11 @@ class AutonomousFlowAgent:
         console.print(f"   Các mục menu: {top_names}")
 
         features: List[FeatureModule] = []
-        for item in top_items:
+        total_top = len(top_items)
+        for idx, item in enumerate(top_items, 1):
             name = item["text"]
+            if on_progress:
+                on_progress(f"Lượt 1 (Trinh sát {idx}/{total_top}): Đang khảo sát mục '{name}'...")
             if name.strip().lower() == landing.strip().lower():
                 features.append(FeatureModule(
                     name=name, selector=name, location=region, click_path=[name],
@@ -487,7 +587,12 @@ class AutonomousFlowAgent:
 
         if analyzer is not None:
             console.print("[cyan]🧠 AI đang chắp nối Bản đồ + Mục tiêu + Ghi chú để lập Kịch bản...[/cyan]")
-            k_map.flow_plan = analyzer.plan_flow(k_map, goal, user_notes)
+            if on_progress:
+                on_progress("Lượt 1 (AI Planner): Gemini đang thiết kế kịch bản hướng dẫn từ bản đồ thực tế...")
+            if hasattr(analyzer, "aplan_flow") and inspect.iscoroutinefunction(analyzer.aplan_flow):
+                k_map.flow_plan = await analyzer.aplan_flow(k_map, goal, user_notes)
+            else:
+                k_map.flow_plan = await asyncio.to_thread(analyzer.plan_flow, k_map, goal, user_notes)
             fp = k_map.flow_plan
             console.print(f"📋 Kịch bản ({'AI' if fp.planned_by_ai else 'dự phòng tuần tự'}) gồm {len(fp.steps)} bước:")
             for i, s in enumerate(fp.steps, 1):
@@ -590,10 +695,13 @@ class AutonomousFlowAgent:
         knowledge_map: Optional[SiteKnowledgeMap] = None,
         run_tag: str = "",
         analyzer=None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> List[RecordedAction]:
         tag = run_tag or str(int(time.time()))
         recorded: List[RecordedAction] = []
         console.print(f"[bold cyan]🎬 [Lượt 2 · Viết Hướng Dẫn][/bold cyan] Bắt đầu ghi hình tại: [underline]{url}[/underline]")
+        if on_progress:
+            on_progress(f"Lượt 2 (Ghi hình): Bắt đầu thực thi kịch bản trên {url}...")
 
         async with async_playwright() as p:
             browser = await self._launch_browser(p)
@@ -613,6 +721,8 @@ class AutonomousFlowAgent:
                     step_role=role, page_context=page_context, plan_purpose=purpose, talking_points=points or [],
                 ))
                 console.print(f"[cyan]▶ Bước {idx}[/cyan] [{role}] {text}")
+                if on_progress:
+                    on_progress(f"Lượt 2 (Ghi hình bước {idx}): {text}")
 
             # 1. Truy cập + đăng nhập
             await page.goto(url, wait_until="domcontentloaded", timeout=settings.browser_timeout_ms)
@@ -623,7 +733,9 @@ class AutonomousFlowAgent:
             # 2. Nếu Lượt 1 không có kịch bản -> trinh sát ngay trong phiên này
             if not knowledge_map or not knowledge_map.flow_plan or not knowledge_map.flow_plan.steps:
                 console.print("[yellow]⚠️ Chưa có Kịch bản từ Lượt 1 — trinh sát trực tiếp trong phiên ghi hình.[/yellow]")
-                knowledge_map = await self._build_knowledge_map(page, url, "", goal, user_notes, analyzer)
+                knowledge_map = await self._build_knowledge_map(
+                    page, url, "", goal, user_notes, analyzer=analyzer, on_progress=on_progress
+                )
                 if not knowledge_map.flow_plan:
                     from src.ai.gemini_client import GeminiAnalyzer
                     knowledge_map.flow_plan = (analyzer or GeminiAnalyzer()).fallback_flow_plan(knowledge_map, goal)
@@ -672,7 +784,6 @@ class AutonomousFlowAgent:
         target = s.click_path[-1]
         prefix = s.click_path[:-1]
 
-        # Chuẩn bị đường đi tới phần tử (mở menu cha nếu cần, không thu gọn menu đang mở)
         if prefix:
             if not await self._is_visible_text(page, target, region):
                 if not await self._open_path(page, prefix, region, dashboard_url):
@@ -717,18 +828,19 @@ class AutonomousFlowAgent:
         await self._dismiss_overlays(page)
 
     async def _group_bbox(self, page: Page, parent: str, kids: List[str], region: str) -> Optional[BoundingBox]:
-        """Khung bao menu cha + các menu con vừa xổ ra"""
+        """Khung bao menu cha + các menu con vừa xổ ra (sử dụng tọa độ viewport vy chuẩn xác)"""
         items = await self._collect_nav(page, region)
         names = {parent.lower(), *[k.lower() for k in kids]}
         boxes = [it for it in items if it["text"].lower() in names]
         if not boxes:
             return None
-        scroll_y = await page.evaluate("window.scrollY")
         x1 = min(b["x"] for b in boxes)
-        y1 = min(b["y"] for b in boxes) - scroll_y
+        y1 = min(b.get("vy", b["y"]) for b in boxes)
         x2 = max(b["x"] + b["w"] for b in boxes)
-        y2 = max(b["y"] + b["h"] for b in boxes) - scroll_y
-        return BoundingBox(x=x1, y=max(0, y1), w=x2 - x1, h=min(y2 - y1, settings.viewport_height))
+        y2 = max(b.get("vy", b["y"]) + b["h"] for b in boxes)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return BoundingBox(x=max(0, x1), y=max(0, y1), w=x2 - x1, h=min(y2 - y1, settings.viewport_height))
 
     # ==================================================================
     # Bộ tìm phần tử đăng nhập
@@ -736,10 +848,20 @@ class AutonomousFlowAgent:
     async def _find_login_trigger(self, page: Page):
         selectors = [
             "a:has-text('Log in')", "a:has-text('Đăng nhập')", "button:has-text('Log in')", "button:has-text('Đăng nhập')",
-            "a:has-text('Sign in')", "button:has-text('Sign in')", "a[href*='login' i]", "a[href*='oidc' i]",
-            "a[href*='auth' i]", ".login-btn", "#login-btn",
+            "a:has-text('Sign in')", "button:has-text('Sign in')", "a:has-text('Login')", "button:has-text('Login')",
+            "a[href*='login' i]", "a[href*='oidc' i]", "a[href*='auth' i]", ".login-btn", "#login-btn",
         ]
         for sel in selectors:
+            try:
+                el = await page.query_selector(sel)
+                if el and await el.is_visible():
+                    return el
+            except Exception:
+                continue
+        return None
+
+    async def _find_password_input(self, page: Page):
+        for sel in ("input[type='password']", "input[name*='pass' i]", "input[id*='pass' i]"):
             try:
                 el = await page.query_selector(sel)
                 if el and await el.is_visible():
@@ -754,18 +876,34 @@ class AutonomousFlowAgent:
                 try:
                     el = await page.query_selector(sel)
                     if el and await el.is_visible():
-                        return el
+                        inp_type = (await el.get_attribute("type") or "text").lower()
+                        if inp_type not in ("hidden", "password", "submit", "button", "checkbox", "radio"):
+                            return el
                 except Exception:
                     continue
         try:
-            return await page.query_selector("input[type='text']:visible, input[type='email']:visible")
+            return await page.query_selector("input[type='email']:visible, input[type='text']:visible")
         except Exception:
             return None
 
+    async def _find_next_or_submit_button(self, page: Page):
+        selectors = [
+            "button:has-text('Tiếp tục')", "button:has-text('Next')", "button:has-text('Continue')",
+            "input[type='submit']", "button[type='submit']",
+        ]
+        for sel in selectors:
+            try:
+                el = await page.query_selector(sel)
+                if el and await el.is_visible():
+                    return el
+            except Exception:
+                continue
+        return None
+
     async def _find_submit_button(self, page: Page):
         selectors = [
-            "button[type='submit']", "input[type='submit']", "button:has-text('Login')",
-            "button:has-text('Đăng nhập')", "button:has-text('Sign In')", "button.btn-primary",
+            "button[type='submit']", "input[type='submit']", "button:has-text('Log in')", "button:has-text('Login')",
+            "button:has-text('Đăng nhập')", "button:has-text('Sign In')", "button:has-text('Sign in')", "button.btn-primary",
         ]
         for sel in selectors:
             try:

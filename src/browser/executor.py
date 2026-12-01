@@ -15,6 +15,7 @@ from rich.console import Console
 
 from config.settings import settings
 from src.ai.schemas import RecordedAction, BoundingBox
+from src.browser.base import launch_browser, safe_screenshot, sanitize_action_input
 
 console = Console()
 
@@ -54,52 +55,17 @@ class BrowserExecutor:
         self.output_raw_dir = settings.output_dir / "raw_screenshots"
         self.output_raw_dir.mkdir(parents=True, exist_ok=True)
 
-    async def _safe_screenshot(self, page: Page, path: str, max_retries: int = 4, delay: float = 1.0) -> bool:
-        """Chụp ảnh an toàn với cơ chế retry khi trang đang chuyển hướng"""
-        for attempt in range(max_retries):
-            try:
-                if page.is_closed():
-                    return False
-                await page.screenshot(path=path, timeout=5000)
-                return True
-            except Exception:
-                if attempt < max_retries - 1:
-                    try:
-                        await page.wait_for_load_state("domcontentloaded", timeout=4000)
-                    except Exception:
-                        pass
-                    await asyncio.sleep(delay * (attempt + 1))
-                else:
-                    try:
-                        await asyncio.sleep(1.5)
-                        await page.screenshot(path=path, timeout=8000)
-                        return True
-                    except Exception:
-                        return False
-        return False
+    async def _safe_screenshot(self, page: Page, path: str, max_retries: int = 4, delay: float = 0.8) -> bool:
+        return await safe_screenshot(page, path, max_retries=max_retries, delay=delay)
 
     async def _launch_browser(self, p) -> Browser:
-        """Launch browser with fallback to system channels"""
-        channels = ["msedge", "chrome", None]
-        last_error = None
-        for ch in channels:
-            try:
-                kwargs = {
-                    "headless": self.headless,
-                    "args": ["--no-sandbox", "--disable-dev-shm-usage"]
-                }
-                if ch:
-                    kwargs["channel"] = ch
-                return await p.chromium.launch(**kwargs)
-            except Exception as e:
-                last_error = e
-                continue
-        raise RuntimeError(f"Could not launch browser: {last_error}")
+        return await launch_browser(p, headless=self.headless)
 
     async def execute_scenario(
         self,
         scenario_steps: List[Union[Dict[str, Any], ActionStepConfig]],
         initial_url: Optional[str] = None,
+        run_tag: str = "",
     ) -> List[RecordedAction]:
         """
         Thực hiện toàn bộ kịch bản từ A-Z và thu thập danh sách RecordedAction
@@ -125,10 +91,11 @@ class BrowserExecutor:
                 await asyncio.sleep(1.0)
 
             for idx, step_cfg in enumerate(step_configs, start=1):
-                val_hint = f'-> "{step_cfg.value}"' if step_cfg.value else ""
+                safe_val, _ = sanitize_action_input(step_cfg.action, step_cfg.target, step_cfg.label, step_cfg.value, page.url)
+                val_hint = f'-> "{safe_val}"' if safe_val else ""
                 console.print(f"\n[cyan]▶ Bước {idx}:[/cyan] [{step_cfg.action.upper()}] {step_cfg.target or ''} {val_hint}")
                 
-                action_rec = await self._execute_single_step(page, idx, step_cfg)
+                action_rec = await self._execute_single_step(page, idx, step_cfg, run_tag=run_tag)
                 if action_rec:
                     recorded_actions.append(action_rec)
 
@@ -141,10 +108,12 @@ class BrowserExecutor:
         self,
         page: Page,
         step_number: int,
-        step_cfg: ActionStepConfig
+        step_cfg: ActionStepConfig,
+        run_tag: str = "",
     ) -> Optional[RecordedAction]:
-        """Thực thi một bước đơn lẻ và ghi lại ảnh chụp + bounding box"""
-        screenshot_filename = f"step_{step_number:02d}_raw.png"
+        """Thực thi một bước đơn lẻ và ghi lại ảnh chụp + bounding box (tự động che thông tin nhạy cảm)"""
+        prefix = f"{run_tag}_" if run_tag else ""
+        screenshot_filename = f"{prefix}step_{step_number:02d}_raw.png"
         raw_screenshot_path = str(self.output_raw_dir / screenshot_filename)
 
         action_type = step_cfg.action
@@ -253,17 +222,28 @@ class BrowserExecutor:
         # Chờ sau thao tác để animation/load hoàn thành
         await asyncio.sleep(step_cfg.wait_after)
 
+        # Sanitization by Default: tuyệt đối không lưu mật khẩu/tài khoản thật vào RecordedAction
+        sanitized_val, detected_role = sanitize_action_input(
+            action_type=action_type,
+            selector=target,
+            label_or_text=step_cfg.label or element_text,
+            value=value,
+            page_url=page.url,
+        )
+        normalized_action = action_type if action_type in ("navigate", "click", "fill", "select", "hover", "scroll", "custom") else "custom"
+
         return RecordedAction(
             step_number=step_number,
-            action_type=action_type,  # type: ignore
+            action_type=normalized_action,  # type: ignore
             selector=target,
-            input_value=value,
-            element_text=element_text or step_cfg.label or target,
+            input_value=sanitized_val,
+            element_text=step_cfg.label or element_text or target,
             bounding_box=bbox,
             raw_screenshot_path=raw_screenshot_path,
             timestamp=time.time(),
             page_title=await page.title() or "",
-            page_url=page.url
+            page_url=page.url,
+            step_role=detected_role,  # type: ignore
         )
 
     async def _find_element(self, page: Page, target: Optional[str]):

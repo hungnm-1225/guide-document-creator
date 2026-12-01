@@ -15,6 +15,7 @@ from rich.console import Console
 
 from config.settings import settings
 from src.ai.schemas import ReconReport, UIElementInfo, BoundingBox
+from src.browser.base import launch_browser, safe_screenshot
 
 console = Console()
 
@@ -27,48 +28,11 @@ class UIReconnaissance:
         self.browser: Optional[Browser] = None
         self.page: Optional[Page] = None
 
-    async def _safe_screenshot(self, page: Page, path: str, max_retries: int = 4, delay: float = 1.0) -> bool:
-        """Chụp ảnh an toàn với cơ chế retry khi trang đang chuyển hướng"""
-        for attempt in range(max_retries):
-            try:
-                if page.is_closed():
-                    return False
-                await page.screenshot(path=path, timeout=5000)
-                return True
-            except Exception:
-                if attempt < max_retries - 1:
-                    try:
-                        await page.wait_for_load_state("domcontentloaded", timeout=4000)
-                    except Exception:
-                        pass
-                    await asyncio.sleep(delay * (attempt + 1))
-                else:
-                    try:
-                        await asyncio.sleep(1.5)
-                        await page.screenshot(path=path, timeout=8000)
-                        return True
-                    except Exception:
-                        return False
-        return False
+    async def _safe_screenshot(self, page: Page, path: str, max_retries: int = 4, delay: float = 0.8) -> bool:
+        return await safe_screenshot(page, path, max_retries=max_retries, delay=delay)
 
     async def _launch_browser(self, p) -> Browser:
-        """Launch browser trying system edge/chrome channels first for maximum compatibility"""
-        channels = ["msedge", "chrome", None]
-        last_error = None
-        for ch in channels:
-            try:
-                launch_kwargs = {
-                    "headless": self.headless,
-                    "args": ["--no-sandbox", "--disable-dev-shm-usage"]
-                }
-                if ch:
-                    launch_kwargs["channel"] = ch
-                browser = await p.chromium.launch(**launch_kwargs)
-                return browser
-            except Exception as e:
-                last_error = e
-                continue
-        raise RuntimeError(f"Could not launch browser: {last_error}")
+        return await launch_browser(p, headless=self.headless)
 
     async def survey_url(
         self,
@@ -144,6 +108,25 @@ class UIReconnaissance:
             return False
 
         console.print("[cyan]🔑 Phát hiện yêu cầu đăng nhập, đang kiểm tra form...[/cyan]")
+        # Nếu trang đích có nút mở cổng SSO (Log in / Đăng nhập), bấm trước để vào form
+        trigger_selectors = [
+            "a:has-text('Log in')", "button:has-text('Log in')",
+            "a:has-text('Đăng nhập')", "button:has-text('Đăng nhập')",
+            "a:has-text('Sign in')", "button:has-text('Sign in')",
+            "a[href*='login' i]", "a[href*='oidc' i]",
+        ]
+        if not await page.query_selector("input[type='password']"):
+            for tsel in trigger_selectors:
+                trig = await page.query_selector(tsel)
+                if trig and await trig.is_visible():
+                    await trig.click()
+                    try:
+                        await page.wait_for_load_state("domcontentloaded", timeout=6000)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(1.2)
+                    break
+
         user_selectors = [
             "input[type='email']",
             "input[name='email']",

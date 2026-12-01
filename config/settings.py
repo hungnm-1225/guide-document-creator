@@ -3,6 +3,7 @@ Configuration and Environment Settings
 """
 import os
 from pathlib import Path
+from typing import Optional
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
@@ -17,7 +18,7 @@ TEMPLATES_DIR = BASE_DIR / "templates"
 class VisualTheme(BaseModel):
     """Visual theme settings for highlighting, overlays and cards (Open-Design inspired)"""
     # Spotlight overlay
-    spotlight_opacity: float = 0.35  # Darken non-target area by 35%
+    spotlight_opacity: float = Field(default_factory=lambda: float(os.getenv("SPOTLIGHT_OPACITY", "0.35")))
     spotlight_blur: bool = False
     
     # Target highlight box
@@ -134,5 +135,20 @@ def persist_env(updates: dict[str, str]) -> Path:
             settings.tts_voice_vi = v
         elif k == "TTS_VOICE_EN":
             settings.tts_voice_en = v
+        elif k == "SPOTLIGHT_OPACITY":
+            try:
+                settings.theme.spotlight_opacity = float(v)
+            except ValueError:
+                pass
 
     return env_file
+
+
+def mask_api_key(key: Optional[str]) -> str:
+    """Che dấu API Key để hiển thị an toàn trên Web UI mà không làm lộ secret qua mạng"""
+    clean = (key or "").strip()
+    if not clean or clean == "your_gemini_api_key_here":
+        return ""
+    if len(clean) <= 10:
+        return "••••••••"
+    return f"{clean[:6]}••••••••{clean[-4:]}"

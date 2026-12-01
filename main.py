@@ -2,8 +2,10 @@
 Main CLI Entrypoint for Guide Document Creator
 Automated User-Guide Content Factory (Docs, Slides, Videos)
 """
+import os
 import sys
 import json
+import time
 import asyncio
 from pathlib import Path
 from typing import Optional, List
@@ -72,10 +74,12 @@ def run_scenario(
 def auto_guide(
     url: str = typer.Option(..., "--url", "-u", help="URL website cần tạo hướng dẫn"),
     goal: str = typer.Option(..., "--goal", "-g", help="Mục tiêu hướng dẫn (ví dụ: 'Đăng nhập và tìm kiếm sản phẩm')"),
+    notes: Optional[str] = typer.Option(None, "--notes", "-n", help="Ghi chú / chỉ đạo nghiệp vụ chi tiết"),
     user: Optional[str] = typer.Option(None, "--user", help="Tài khoản đăng nhập (nếu có)"),
     password: Optional[str] = typer.Option(None, "--password", help="Mật khẩu đăng nhập (nếu có)"),
     lang: str = typer.Option("both", "--lang", "-l", help="Ngôn ngữ xuất: 'vi', 'en', hoặc 'both'"),
     video: bool = typer.Option(True, "--video/--no-video", help="Bật/tắt việc tạo video thuyết minh MP4"),
+    two_pass: bool = typer.Option(True, "--two-pass/--single-pass", help="Sử dụng kiến trúc AI 2 lượt (Scout -> Producer)"),
     headless: bool = typer.Option(True, "--headless/--no-headless", help="Chạy trình duyệt ngầm (headless)"),
 ):
     """Khảo sát thực tế website -> AI tự lập kế hoạch -> Thực thi và sản xuất tài liệu."""
@@ -83,15 +87,28 @@ def auto_guide(
     creds = {"username": user, "password": password} if (user or password) else None
 
     pipeline = GuidePipeline(headless=headless)
-    asyncio.run(
-        pipeline.run_autonomous_guide(
-            url=url,
-            user_goal=goal,
-            credentials=creds,
-            languages=languages,
-            generate_video=video,
+    if two_pass:
+        asyncio.run(
+            pipeline.run_autonomous_flow(
+                url=url,
+                goal=goal,
+                credentials=creds,
+                languages=languages,
+                generate_video=video,
+                user_notes=notes,
+                enable_two_pass=True,
+            )
         )
-    )
+    else:
+        asyncio.run(
+            pipeline.run_autonomous_guide(
+                url=url,
+                user_goal=goal,
+                credentials=creds,
+                languages=languages,
+                generate_video=video,
+            )
+        )
 
 
 @app.command("survey")
@@ -145,7 +162,9 @@ def run_demo(
 
 
 def _free_port_if_in_use(port: int = 8000):
-    """Tự động kiểm tra và giải phóng cổng nếu có tiến trình cũ đang chiếm dụng (tránh lỗi Errno 10048)"""
+    """Tự động kiểm tra và giải phóng cổng trên Windows nếu có tiến trình cũ đang chiếm dụng"""
+    if sys.platform != "win32":
+        return
     import socket
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         in_use = s.connect_ex(("127.0.0.1", port)) == 0
@@ -185,12 +204,14 @@ def run_web(
     ))
 
     if open_browser:
-        async def _open():
-            await asyncio.sleep(1.0)
-            webbrowser.open(f"http://{host}:{port}")
-        # schedule browser open
         import threading
-        threading.Thread(target=lambda: webbrowser.open(f"http://{host}:{port}"), daemon=True).start()
+        browse_host = "127.0.0.1" if host == "0.0.0.0" else host
+
+        def _delayed_open():
+            time.sleep(1.2)
+            webbrowser.open(f"http://{browse_host}:{port}")
+
+        threading.Thread(target=_delayed_open, daemon=True).start()
 
     uvicorn.run("src.web.app:app", host=host, port=port, reload=False)
 

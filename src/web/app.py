@@ -7,7 +7,12 @@ import os
 import sys
 import shutil
 import json
+import hashlib
+import zipfile
+import tempfile
+import importlib.util
 import asyncio
+from datetime import datetime
 from pathlib import Path
 
 # Khắc phục lỗi ConnectionResetError [WinError 10054] do ProactorEventLoop trên Windows khi client đóng tab/kết nối đột ngột
@@ -23,14 +28,15 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from config.settings import settings
+from config.settings import settings, mask_api_key
 from src.ai.schemas import ReconReport
+from src.browser.base import has_display_environment
 from src.pipeline.orchestrator import GuidePipeline
 
 app = FastAPI(
     title="Guide Document Creator Studio",
     description="Giao diện trực quan tự động tạo tài liệu hướng dẫn (DOCX, PPTX 16:9, Video MP4)",
-    version="2.1.0",
+    version="2.2.0",
 )
 
 # CORS
@@ -49,13 +55,32 @@ settings.ensure_directories()
 app.mount("/static/output", StaticFiles(directory=str(settings.output_dir)), name="output")
 
 # Trạng thái tác vụ đang chạy
-pipeline_status = {
+pipeline_status: Dict[str, Any] = {
     "is_running": False,
     "current_step": "",
     "logs": [],
     "last_result": None,
     "error": None,
 }
+
+
+def _push_progress(msg: str):
+    """Cập nhật bước hiện tại và ghi nhật ký tiến trình thời gian thực cho Web UI"""
+    ts = datetime.now().strftime("%H:%M:%S")
+    pipeline_status["current_step"] = msg
+    logs: List[str] = pipeline_status.setdefault("logs", [])
+    entry = f"[{ts}] {msg}"
+    if not logs or logs[-1] != entry:
+        logs.append(entry)
+        if len(logs) > 100:
+            del logs[:-100]
+
+
+def _start_job_status(initial_msg: str):
+    pipeline_status["is_running"] = True
+    pipeline_status["error"] = None
+    pipeline_status["logs"] = []
+    _push_progress(initial_msg)
 
 
 class StepModel(BaseModel):
@@ -287,7 +312,7 @@ def _scan_and_index_guides() -> List[Dict[str, Any]]:
                         tip_pair = _pair(ai_c.get("tip")) if ai_c.get("tip") else None
 
                         img_path = s.get("annotated_screenshot_path") or s.get("image") or ""
-                        img_name = Path(img_path).name if img_path else ""
+                        img_name = Path(str(img_path).replace("\\", "/")).name if img_path else ""
                         img_url = f"/static/output/annotated_images/{img_name}" if img_name else ""
 
                         formatted_steps.append({
@@ -345,6 +370,47 @@ async def get_single_guide_endpoint(guide_id: str):
         if g["guide_id"] == guide_id:
             return g
     raise HTTPException(status_code=404, detail="Không tìm thấy phiên hướng dẫn")
+
+
+@app.get("/api/guides/{guide_id}/download-zip")
+async def download_guide_zip_endpoint(guide_id: str):
+    """Đóng gói trọn bộ thành phẩm (DOCX, PPTX, MD, MP4 & ảnh minh họa) của phiên hướng dẫn thành 1 file .zip"""
+    safe_gid = Path(guide_id).name
+    if safe_gid != guide_id or ".." in guide_id:
+        raise HTTPException(status_code=400, detail="Mã phiên không hợp lệ")
+
+    collected: List[tuple[Path, str]] = []
+    for sub in ("documents", "slides", "videos"):
+        folder = settings.output_dir / sub
+        if folder.exists():
+            for fp in folder.glob(f"*{safe_gid}*"):
+                if fp.is_file():
+                    collected.append((fp, f"{sub}/{fp.name}"))
+
+    ann_dir = settings.output_dir / "annotated_images"
+    if ann_dir.exists():
+        for fp in sorted(ann_dir.glob(f"{safe_gid}_*")):
+            if fp.is_file():
+                collected.append((fp, f"annotated_images/{fp.name}"))
+
+    if not collected:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp thành phẩm nào cho phiên này")
+
+    zip_dir = Path(tempfile.gettempdir()) / "guide_creator_zips"
+    zip_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = zip_dir / f"{safe_gid}_artifacts.zip"
+
+    def _build_zip():
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for src_fp, arcname in collected:
+                zf.write(src_fp, arcname=arcname)
+
+    await asyncio.to_thread(_build_zip)
+    return FileResponse(
+        str(zip_path),
+        media_type="application/zip",
+        filename=f"{safe_gid}_tron_bo_tai_lieu.zip",
+    )
 
 
 @app.delete("/api/guides/{guide_id}")
@@ -412,31 +478,37 @@ async def delete_single_file_endpoint(rel_path: str):
 
 @app.get("/api/system/health")
 async def get_system_health():
-    """Kiểm tra và báo cáo chẩn đoán trạng thái hoạt động của toàn bộ hệ thống"""
-    # 1. Gemini
-    has_gemini_key = bool(settings.gemini_api_key and len(settings.gemini_api_key) > 5)
+    """
+    Kiểm tra và báo cáo chẩn đoán trạng thái hoạt động của toàn bộ hệ thống.
+    KHÔNG tự động nạp mô hình ONNX VieNeu-TTS nặng vào RAM khi chỉ kiểm tra sức khỏe hệ thống!
+    """
+    has_gemini_key = bool(
+        settings.gemini_api_key
+        and len(settings.gemini_api_key.strip()) > 5
+        and settings.gemini_api_key.strip() != "your_gemini_api_key_here"
+    )
     model = settings.gemini_model
     quota_desc = "500 lượt/ngày (Miễn phí)" if "lite" in model else "20 lượt/ngày"
 
-    # 2. VieNeu-TTS
-    vieneu_ready = False
-    try:
-        from src.generators.video_gen import VieNeuTTSProvider
-        vieneu_ready = VieNeuTTSProvider.get_engine() is not None
-    except Exception:
-        vieneu_ready = False
+    # Kiểm tra nhẹ thư viện VieNeu mà không load trọng số vào RAM
+    from src.generators.video_gen import VieNeuTTSProvider
+    vieneu_pkg_installed = importlib.util.find_spec("vieneu") is not None
+    vieneu_loaded = VieNeuTTSProvider._engine is not None
+    vieneu_ready = vieneu_loaded or (settings.tts_engine_vi == "vieneu" and vieneu_pkg_installed)
 
-    # 3. FFmpeg
     ffmpeg_ready = shutil.which("ffmpeg") is not None
+    display_ready = has_display_environment()
 
-    # 4. Storage size
     total_size = 0
     total_files = 0
     for root, _, files in os.walk(settings.output_dir):
         for f in files:
             p = Path(root) / f
-            total_size += p.stat().st_size
-            total_files += 1
+            try:
+                total_size += p.stat().st_size
+                total_files += 1
+            except OSError:
+                pass
 
     return {
         "gemini": {
@@ -450,7 +522,7 @@ async def get_system_health():
             "engine": settings.tts_engine_vi,
             "voice": settings.vieneu_voice,
             "mode": settings.vieneu_mode,
-            "status": "Sẵn sàng (Thần kinh on-device)" if vieneu_ready else "Đang dùng Microsoft Edge-TTS dự phòng",
+            "status": "Sẵn sàng (VieNeu-TTS)" if settings.tts_engine_vi == "vieneu" and vieneu_pkg_installed else "Đang dùng Microsoft Edge-TTS",
         },
         "ffmpeg": {
             "ready": ffmpeg_ready,
@@ -458,7 +530,8 @@ async def get_system_health():
         },
         "browser": {
             "ready": True,
-            "engine": "Playwright Chromium / MS Edge",
+            "display_ready": display_ready,
+            "engine": "Playwright Chromium",
             "viewport": f"{settings.viewport_width}x{settings.viewport_height}",
         },
         "storage": {
@@ -507,20 +580,17 @@ async def run_auto_endpoint(payload: AutoPilotPayload):
         raise HTTPException(status_code=400, detail="Một tác vụ khác đang được xử lý. Vui lòng đợi.")
 
     async def _async_run():
-        pipeline_status["is_running"] = True
-        pipeline_status["error"] = None
-        pipeline_status["current_step"] = f"Khởi chạy AI Tự Động Hóa 2 lượt trên {payload.url}..."
+        _start_job_status(f"Khởi chạy AI Tự Động Hóa 2 lượt trên {payload.url}...")
 
         if payload.model:
             settings.gemini_model = payload.model
             from config.settings import persist_env
             persist_env({"GEMINI_MODEL": payload.model})
 
-        pipeline = GuidePipeline(headless=True)
+        pipeline = GuidePipeline(headless=True, on_progress=_push_progress)
         creds = {"username": payload.username, "password": payload.password} if (payload.username or payload.password) else None
 
         try:
-            pipeline_status["current_step"] = "Lượt 1: Pioneer Scout đang thám hiểm ngóc ngách hệ thống & chuyển hướng OpenID SSO..."
             result = await pipeline.run_autonomous_flow(
                 url=payload.url,
                 goal=payload.goal,
@@ -537,10 +607,10 @@ async def run_auto_endpoint(payload: AutoPilotPayload):
                 "artifacts": result["artifacts"],
                 "guide_id": gid,
             }
-            pipeline_status["current_step"] = "Hoàn tất thành công toàn bộ tài liệu & video chi tiết!"
+            _push_progress("Hoàn tất thành công toàn bộ tài liệu & video chi tiết!")
         except Exception as e:
             pipeline_status["error"] = str(e)
-            pipeline_status["current_step"] = "Gặp lỗi: " + str(e)
+            _push_progress("Gặp lỗi: " + str(e))
         finally:
             pipeline_status["is_running"] = False
 
@@ -552,12 +622,15 @@ async def run_auto_endpoint(payload: AutoPilotPayload):
 async def run_recorder_endpoint(payload: RecorderPayload):
     if pipeline_status["is_running"]:
         raise HTTPException(status_code=400, detail="Một tác vụ khác đang được xử lý. Vui lòng đợi.")
+    if not has_display_environment():
+        raise HTTPException(
+            status_code=400,
+            detail="Máy chủ hiện đang chạy ở chế độ Headless Linux/Docker (không có màn hình GUI) nên không thể bật cửa sổ Trợ Lý Ghi Hình. Hãy sử dụng chế độ 'AI Tự Động Hóa 100%'!",
+        )
 
     async def _async_run():
-        pipeline_status["is_running"] = True
-        pipeline_status["error"] = None
-        pipeline_status["current_step"] = "Đang mở cửa sổ trình duyệt tương tác. Hãy thao tác tự do..."
-        pipeline = GuidePipeline(headless=False)
+        _start_job_status("Đang mở cửa sổ trình duyệt tương tác. Hãy thao tác tự do...")
+        pipeline = GuidePipeline(headless=False, on_progress=_push_progress)
         try:
             result = await pipeline.run_recorder_flow(
                 initial_url=payload.url,
@@ -572,10 +645,10 @@ async def run_recorder_endpoint(payload: RecorderPayload):
                 "artifacts": result["artifacts"],
                 "guide_id": gid,
             }
-            pipeline_status["current_step"] = "Hoàn tất ghi và tạo tài liệu thành công!"
+            _push_progress("Hoàn tất ghi và tạo tài liệu thành công!")
         except Exception as e:
             pipeline_status["error"] = str(e)
-            pipeline_status["current_step"] = "Gặp lỗi: " + str(e)
+            _push_progress("Gặp lỗi: " + str(e))
         finally:
             pipeline_status["is_running"] = False
 
@@ -584,28 +657,42 @@ async def run_recorder_endpoint(payload: RecorderPayload):
 
 
 @app.get("/api/tts/preview")
-async def preview_voice_endpoint(engine: str = "vieneu", voice: str = "Ái Hân", lang: str = "vi"):
-    """Tạo nhanh file mẫu âm thanh 2-3 giây để người dùng nghe thử trước khi tạo video"""
-    sample_text = f"Xin chào, đây là giọng đọc thử nghiệm {voice} của VieNeu T T S." if engine == "vieneu" else f"Xin chào, đây là giọng đọc thử nghiệm của hệ thống."
-    if lang == "en":
+async def preview_voice_endpoint(
+    engine: str = "vieneu",
+    voice: str = "Ái Hân",
+    lang: str = "vi",
+    text: Optional[str] = None,
+):
+    """Tạo nhanh file mẫu âm thanh theo câu nhập tùy ý hoặc câu mẫu mặc định (non-blocking)"""
+    custom_txt = (text or "").strip()[:450]
+    if custom_txt:
+        sample_text = custom_txt
+    elif lang == "en":
         sample_text = f"Hello, this is a sample preview of {voice} voice."
+    elif engine == "vieneu":
+        sample_text = f"Xin chào, đây là giọng đọc thử nghiệm {voice} của VieNeu T T S."
+    else:
+        sample_text = "Xin chào, đây là giọng đọc thử nghiệm của hệ thống hướng dẫn tự động."
 
-    safe_v = voice.replace(" ", "_").replace("·", "")
-    preview_file = settings.output_dir / "audio" / f"preview_{engine}_{safe_v}_{lang}.mp3"
+    safe_v = "".join(ch if ch.isalnum() else "_" for ch in voice)[:24]
+    txt_hash = hashlib.md5(sample_text.encode("utf-8")).hexdigest()[:8]
+    preview_file = settings.output_dir / "audio" / f"preview_{engine}_{safe_v}_{lang}_{txt_hash}.mp3"
     preview_file.parent.mkdir(parents=True, exist_ok=True)
 
-    if engine == "vieneu":
-        from src.generators.video_gen import VieNeuTTSProvider
-        ok = VieNeuTTSProvider.generate_audio(sample_text, str(preview_file), voice=voice)
-        if not ok:
+    if not preview_file.exists() or preview_file.stat().st_size < 100:
+        if engine == "vieneu" and lang == "vi":
+            from src.generators.video_gen import VieNeuTTSProvider
+            ok = await asyncio.to_thread(VieNeuTTSProvider.generate_audio, sample_text, str(preview_file), voice)
+            if not ok:
+                import edge_tts
+                comm = edge_tts.Communicate(sample_text, settings.tts_voice_vi)
+                await comm.save(str(preview_file))
+        else:
             import edge_tts
-            comm = edge_tts.Communicate(sample_text, settings.tts_voice_vi)
+            fallback_v = settings.tts_voice_en if lang == "en" else settings.tts_voice_vi
+            v = voice if voice and ("Neural" in voice or "en-" in voice or "vi-" in voice) else fallback_v
+            comm = edge_tts.Communicate(sample_text, v)
             await comm.save(str(preview_file))
-    else:
-        import edge_tts
-        v = voice if voice and ("Neural" in voice or "en-" in voice) else settings.tts_voice_vi
-        comm = edge_tts.Communicate(sample_text, v)
-        await comm.save(str(preview_file))
 
     return FileResponse(str(preview_file), media_type="audio/mpeg")
 
@@ -616,10 +703,8 @@ async def run_scenario_endpoint(payload: ScenarioPayload):
         raise HTTPException(status_code=400, detail="Một tác vụ khác đang được xử lý. Vui lòng đợi.")
 
     async def _async_run():
-        pipeline_status["is_running"] = True
-        pipeline_status["error"] = None
-        pipeline_status["current_step"] = "Khởi chạy kịch bản tùy chỉnh..."
-        pipeline = GuidePipeline(headless=True)
+        _start_job_status("Khởi chạy kịch bản JSON tùy chỉnh...")
+        pipeline = GuidePipeline(headless=True, on_progress=_push_progress)
         try:
             result = await pipeline.run_scenario_pipeline(
                 scenario_data=payload.model_dump(),
@@ -634,10 +719,10 @@ async def run_scenario_endpoint(payload: ScenarioPayload):
                 "artifacts": result["artifacts"],
                 "guide_id": gid,
             }
-            pipeline_status["current_step"] = "Hoàn tất thành công!"
+            _push_progress("Hoàn tất kịch bản thành công!")
         except Exception as e:
             pipeline_status["error"] = str(e)
-            pipeline_status["current_step"] = "Gặp lỗi!"
+            _push_progress("Gặp lỗi: " + str(e))
         finally:
             pipeline_status["is_running"] = False
 
@@ -666,12 +751,18 @@ async def survey_endpoint(payload: SurveyPayload):
 async def get_settings():
     from config.settings import BASE_DIR
     env_file = BASE_DIR / ".env"
+    has_key = bool(
+        settings.gemini_api_key
+        and len(settings.gemini_api_key.strip()) > 5
+        and settings.gemini_api_key.strip() != "your_gemini_api_key_here"
+    )
     return {
-        "gemini_api_key": settings.gemini_api_key,
-        "gemini_api_key_set": bool(settings.gemini_api_key and settings.gemini_api_key != "your_gemini_api_key_here"),
+        "gemini_api_key": "",  # Bảo mật: không bao giờ trả khóa thô qua mạng
+        "gemini_api_key_masked": mask_api_key(settings.gemini_api_key),
+        "gemini_api_key_set": has_key,
         "gemini_model": settings.gemini_model,
         "tts_engine_vi": getattr(settings, "tts_engine_vi", "vieneu"),
-        "vieneu_voice": getattr(settings, "vieneu_voice", "hn_nu"),
+        "vieneu_voice": getattr(settings, "vieneu_voice", "Ái Hân"),
         "vieneu_mode": getattr(settings, "vieneu_mode", "v3nano"),
         "tts_voice_vi": settings.tts_voice_vi,
         "tts_voice_en": settings.tts_voice_en,
@@ -686,7 +777,10 @@ async def update_settings(payload: SettingsPayload):
     from config.settings import persist_env
     updates = {}
     if payload.gemini_api_key is not None:
-        updates["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
+        candidate_key = payload.gemini_api_key.strip()
+        # Chỉ ghi đè API Key khi người dùng thực sự nhập key mới (bỏ qua nếu rỗng hoặc chuỗi mask ••••)
+        if candidate_key and "••••" not in candidate_key:
+            updates["GEMINI_API_KEY"] = candidate_key
     if payload.gemini_model:
         updates["GEMINI_MODEL"] = payload.gemini_model
     if payload.tts_engine_vi:
@@ -701,6 +795,7 @@ async def update_settings(payload: SettingsPayload):
         updates["TTS_VOICE_EN"] = payload.tts_voice_en
     if payload.spotlight_opacity is not None:
         settings.theme.spotlight_opacity = payload.spotlight_opacity
+        updates["SPOTLIGHT_OPACITY"] = str(payload.spotlight_opacity)
 
     env_path = persist_env(updates)
     return {
@@ -763,7 +858,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div>
           <div class="flex items-center gap-2">
             <h1 class="text-base font-bold text-slate-900 tracking-tight leading-none">Guide Creator Studio</h1>
-            <span class="px-1.5 py-0.5 text-[10px] font-bold bg-slate-100 text-slate-600 rounded border border-slate-200">v2.1</span>
+            <span class="px-1.5 py-0.5 text-[10px] font-bold bg-slate-100 text-slate-600 rounded border border-slate-200">v2.2</span>
           </div>
           <p class="text-xs text-slate-500 font-normal mt-0.5">Xây dựng tài liệu hướng dẫn (Word DOCX · Slide 16:9 · Video MP4 AI)</p>
         </div>
@@ -794,16 +889,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <!-- MAIN WIDESCREEN WORKSPACE (KHÔNG CÓ KHOẢNG TRẮNG CHẾT) -->
   <main class="flex-1 w-full px-6 lg:px-10 py-6">
 
-    <!-- GLOBAL STATUS NOTIFIER -->
-    <div id="status-bar" class="hidden mb-6 p-4 bg-white rounded-xl border border-rose-200 shadow-sm flex items-center justify-between">
-      <div class="flex items-center gap-3">
-        <div id="status-spinner" class="animate-spin w-5 h-5 border-2 border-rose-600 border-t-transparent rounded-full"></div>
-        <div>
-          <div id="status-text" class="text-sm font-semibold text-slate-900">Đang khởi tạo...</div>
-          <div class="text-xs text-slate-500">Hệ thống đang tự động điều hướng và xử lý tài nguyên.</div>
+    <!-- GLOBAL STATUS NOTIFIER + LIVE LOGS -->
+    <div id="status-bar" class="hidden mb-6 p-4 bg-white rounded-xl border border-rose-200 shadow-sm space-y-3">
+      <div class="flex items-center justify-between gap-4">
+        <div class="flex items-center gap-3">
+          <div id="status-spinner" class="animate-spin w-5 h-5 border-2 border-rose-600 border-t-transparent rounded-full shrink-0"></div>
+          <div>
+            <div id="status-text" class="text-sm font-semibold text-slate-900">Đang khởi tạo...</div>
+            <div class="text-xs text-slate-500">Tiến trình thực thi bất đồng bộ thời gian thực trên máy chủ.</div>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button onclick="toggleLiveLogs()" class="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg font-medium transition cursor-pointer">Nhật ký trực tiếp</button>
+          <button onclick="loadGuides()" class="text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer">Làm mới dữ liệu</button>
         </div>
       </div>
-      <button onclick="checkArtifacts()" class="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg font-medium transition">Làm mới dữ liệu</button>
+      <pre id="status-logs" class="bg-slate-950 text-emerald-400 font-mono text-[11px] p-3 rounded-lg max-h-36 overflow-y-auto leading-relaxed hidden"></pre>
     </div>
 
     <!-- ============================================================== -->
@@ -878,14 +979,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <!-- Username -->
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Tài khoản / Email</label>
-                <input type="text" id="auto-user" value="demo_student@pythaverse.space" placeholder="user@company.com" class="w-full text-xs px-3 py-2 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-rose-500 focus:outline-none">
+                <input type="text" id="auto-user" value="" placeholder="Nhập tài khoản nếu trang cần đăng nhập..." class="w-full text-xs px-3 py-2 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-rose-500 focus:outline-none">
               </div>
 
               <!-- Password with EYE Toggle -->
               <div>
                 <label class="block text-[11px] font-semibold text-slate-600 mb-1">Mật khẩu</label>
                 <div class="relative">
-                  <input type="password" id="auto-pass" value="MatKhauBaoMat@123" placeholder="••••••••" class="w-full text-xs px-3 py-2 pr-9 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-rose-500 focus:outline-none font-mono">
+                  <input type="password" id="auto-pass" value="" placeholder="Nhập mật khẩu (tự động bảo mật)..." class="w-full text-xs px-3 py-2 pr-9 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-rose-500 focus:outline-none font-mono">
                   <button type="button" onclick="togglePasswordVisibility('auto-pass', 'pass-eye-icon')" class="absolute inset-y-0 right-0 pr-2.5 flex items-center text-slate-400 hover:text-slate-700 transition" title="Xem / Ẩn mật khẩu">
                     <i data-lucide="eye" class="w-4 h-4" id="pass-eye-icon"></i>
                   </button>
@@ -1127,6 +1228,38 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
         </div>
       </div>
+
+      <!-- JSON SCENARIO RUNNER -->
+      <div class="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div>
+            <h3 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <i data-lucide="braces" class="w-4 h-4 text-rose-600"></i> Trình Soạn Thảo & Thực Thi Kịch Bản JSON
+            </h3>
+            <p class="text-xs text-slate-500 mt-0.5">Hỗ trợ selector CSS, XPath, Text hoặc chỉ mục <code>@1, @2</code> từ bảng quét DOM phía trên.</p>
+          </div>
+          <div class="flex items-center gap-2" id="dev-example-btns">
+            <button onclick="loadDevExamples()" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition cursor-pointer">Nạp kịch bản mẫu</button>
+          </div>
+        </div>
+        <textarea id="dev-scenario-json" rows="9" class="w-full text-xs p-3.5 bg-slate-950 text-emerald-300 font-mono rounded-xl border border-slate-800 focus:outline-none focus:ring-2 focus:ring-rose-500" spellcheck="false">{
+  "title_vi": "Hướng Dẫn Tìm Kiếm Thông Tin Trên Wikipedia",
+  "title_en": "Guide to Searching Information on Wikipedia",
+  "url": "https://vi.wikipedia.org",
+  "languages": ["vi"],
+  "generate_video": true,
+  "steps": [
+    { "action": "click", "target": "input[name='search']", "label": "Bấm vào thanh tìm kiếm", "wait_after": 1.0 },
+    { "action": "fill", "target": "input[name='search']", "value": "Trí tuệ nhân tạo", "label": "Nhập từ khóa tìm kiếm", "wait_after": 1.5 },
+    { "action": "click", "target": "button.cdx-search-input__end-button, button[type='submit']", "label": "Bấm nút Tìm kiếm", "wait_after": 2.0 }
+  ]
+}</textarea>
+        <div class="flex justify-end">
+          <button onclick="runDevScenario()" class="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs shadow-sm transition flex items-center gap-1.5 cursor-pointer">
+            <i data-lucide="play" class="w-4 h-4 fill-current"></i> Thực Thi Kịch Bản JSON
+          </button>
+        </div>
+      </div>
     </section>
 
     <!-- ============================================================== -->
@@ -1360,6 +1493,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <!-- JAVASCRIPT & CUSTOM VIDEO PLAYER LOGIC -->
   <script>
+    function esc(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function toggleLiveLogs() {
+      const box = document.getElementById('status-logs');
+      if (box) box.classList.toggle('hidden');
+    }
+
     let customVideo = document.getElementById('custom-video');
     let scrubberBar = document.getElementById('scrubber-bar');
     let scrubberProgress = document.getElementById('scrubber-progress');
@@ -1549,8 +1696,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (type === 'pythaverse') {
         document.getElementById('auto-url').value = 'https://learn.pythaverse.space';
         document.getElementById('auto-goal').value = 'Đăng nhập hệ thống Pythaverse và xem khóa học';
-        document.getElementById('auto-user').value = 'demo_student@pythaverse.space';
-        document.getElementById('auto-pass').value = 'MatKhauBaoMat@123';
       } else if (type === 'wiki') {
         document.getElementById('auto-url').value = 'https://vi.wikipedia.org';
         document.getElementById('auto-goal').value = 'Tìm kiếm thông tin bách khoa toàn thư';
@@ -1578,9 +1723,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (langEn) languages.push('en');
       if (languages.length === 0) languages.push('vi');
 
-      showStatus('Đang khởi động AI Tự Động Hóa 2 lượt (Pioneer Scout ➔ Deep Walkthrough)...', true);
+      showStatus('Đang khởi động AI Tự Động Hóa 2 lượt (Pioneer Scout ➔ Deep Walkthrough)...', true, []);
       try {
-        await fetch('/api/run-auto', {
+        const res = await fetch('/api/run-auto', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1595,6 +1740,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             generate_video: genVideo
           })
         });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          alert(errData.detail || 'Không thể bắt đầu tác vụ.');
+          hideStatus();
+          return;
+        }
         pollStatus();
       } catch (e) {
         alert('Lỗi: ' + e);
@@ -1607,9 +1758,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const title = document.getElementById('rec-title').value.trim();
       if (!url) { alert('Vui lòng nhập URL!'); return; }
 
-      showStatus('Đang mở trình duyệt tương tác. Hãy thao tác và đóng trình duyệt khi xong...', true);
+      showStatus('Đang mở trình duyệt tương tác. Hãy thao tác và đóng trình duyệt khi xong...', true, []);
       try {
-        await fetch('/api/run-recorder', {
+        const res = await fetch('/api/run-recorder', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1619,6 +1770,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             generate_video: true
           })
         });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          alert(errData.detail || 'Không thể mở Trợ Lý Ghi Hình trên máy chủ hiện tại.');
+          hideStatus();
+          return;
+        }
         pollStatus();
       } catch (e) {
         alert('Lỗi: ' + e);
@@ -1634,13 +1791,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const res = await fetch('/api/status');
           const st = await res.json();
           if (st.is_running) {
-            showStatus(st.current_step || 'Đang xử lý tự động...', true);
+            showStatus(st.current_step || 'Đang xử lý tự động...', true, st.logs || []);
           } else {
             clearInterval(pollInterval);
             if (st.error) {
-              showStatus('Lỗi: ' + st.error, false);
+              showStatus('Lỗi: ' + st.error, false, st.logs || []);
             } else if (st.last_result) {
-              showStatus(`Hoàn tất trong ${st.last_result.elapsed_seconds.toFixed(1)}s! Chuyển sang Thư viện thành phẩm...`, false);
+              showStatus(`Hoàn tất trong ${st.last_result.elapsed_seconds.toFixed(1)}s! Chuyển sang Thư viện thành phẩm...`, false, st.logs || []);
               setTimeout(() => {
                 switchTab('artifacts');
                 if (st.last_result && st.last_result.guide_id) {
@@ -1657,11 +1814,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }, 2000);
     }
 
-    function showStatus(text, loading = true) {
+    function showStatus(text, loading = true, logs = null) {
       const bar = document.getElementById('status-bar');
       bar.classList.remove('hidden');
       document.getElementById('status-text').innerText = text;
       document.getElementById('status-spinner').style.display = loading ? 'block' : 'none';
+      const logEl = document.getElementById('status-logs');
+      if (logEl && Array.isArray(logs) && logs.length > 0) {
+        logEl.classList.remove('hidden');
+        logEl.textContent = logs.join('\n');
+        logEl.scrollTop = logEl.scrollHeight;
+      }
     }
 
     function hideStatus() {
@@ -1739,16 +1902,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         item.innerHTML = `
           <div class="flex items-start justify-between gap-2">
             <h4 class="font-bold text-xs text-slate-900 line-clamp-2 ${isSel ? 'text-rose-700' : ''}">
-              ${g.title}
+              ${esc(g.title)}
             </h4>
-            <button onclick="deleteGuide('${g.guide_id}')" class="del-btn p-1 text-slate-300 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition opacity-0 group-hover:opacity-100 shrink-0 cursor-pointer" title="Xóa vĩnh viễn phiên này">
+            <button onclick="deleteGuide('${esc(g.guide_id)}')" class="del-btn p-1 text-slate-300 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition opacity-0 group-hover:opacity-100 shrink-0 cursor-pointer" title="Xóa vĩnh viễn phiên này">
               <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
             </button>
           </div>
 
           <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
             <span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono text-slate-500 flex items-center gap-1">
-              <i data-lucide="clock" class="w-3 h-3 text-slate-400"></i> ${g.created_at || 'Mới'}
+              <i data-lucide="clock" class="w-3 h-3 text-slate-400"></i> ${esc(g.created_at || 'Mới')}
             </span>
             <span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-bold text-slate-600">
               ${g.total_steps || (g.steps ? g.steps.length : 0)} bước
@@ -1822,30 +1985,30 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const fallbackSteps = guide.ai_fallback_steps || [];
       const langBtn = (code, label) => `<button onclick="setGuideLang('${code}')" class="px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${L === code ? 'bg-rose-600 text-white shadow-xs' : 'bg-white text-slate-600 border border-slate-200 hover:border-rose-300'} ${langs.includes(code) ? '' : 'opacity-40 pointer-events-none'}">${label}</button>`;
 
-      // Xây dựng danh sách các bước
+      // Xây dựng danh sách các bước (đã escape chống XSS toàn diện)
       const stepsHtml = (guide.steps || []).map(s => `
         <div class="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
           <div class="flex items-start justify-between gap-3">
             <div class="flex items-center gap-2">
               <span class="w-6 h-6 rounded-full bg-rose-600 text-white font-bold text-xs flex items-center justify-center shrink-0">
-                ${s.step_number}
+                ${esc(s.step_number)}
               </span>
-              <h5 class="font-bold text-xs text-slate-900">${pick(s.title_i18n, s.title)}</h5>
+              <h5 class="font-bold text-xs text-slate-900">${esc(pick(s.title_i18n, s.title))}</h5>
               ${s.is_fallback ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">Nội dung dự phòng</span>' : ''}
             </div>
           </div>
-          <p class="text-xs text-slate-600 leading-relaxed whitespace-pre-line">${pick(s.description_i18n, s.description)}</p>
-          ${s.tip_i18n ? `<p class="text-[11px] text-amber-700 italic">💡 ${pick(s.tip_i18n)}</p>` : ''}
+          <p class="text-xs text-slate-600 leading-relaxed whitespace-pre-line">${esc(pick(s.description_i18n, s.description))}</p>
+          ${s.tip_i18n ? `<p class="text-[11px] text-amber-700 italic">💡 ${esc(pick(s.tip_i18n))}</p>` : ''}
           ${pick(s.voiceover_i18n, s.voiceover) ? `
             <div class="p-2.5 bg-rose-50/70 border border-rose-200 rounded-lg text-xs text-rose-800 flex items-start gap-2">
               <i data-lucide="mic" class="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5"></i>
-              <div class="italic text-[11px]">"${pick(s.voiceover_i18n, s.voiceover)}"</div>
+              <div class="italic text-[11px]">"${esc(pick(s.voiceover_i18n, s.voiceover))}"</div>
             </div>
           ` : ''}
           ${s.image_url ? `
             <div class="aspect-video bg-slate-900 rounded-lg overflow-hidden border border-slate-200 max-h-64">
-              <a href="${s.image_url}" target="_blank" title="Xem ảnh kích thước đầy đủ">
-                <img src="${s.image_url}" class="w-full h-full object-contain hover:scale-105 transition duration-300" alt="Bước ${s.step_number}" />
+              <a href="${esc(s.image_url)}" target="_blank" title="Xem ảnh kích thước đầy đủ">
+                <img src="${esc(s.image_url)}" class="w-full h-full object-contain hover:scale-105 transition duration-300" alt="Bước ${esc(s.step_number)}" />
               </a>
             </div>
           ` : ''}
@@ -1858,15 +2021,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <div>
               <div class="flex items-center gap-2">
-                <span class="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-bold uppercase font-mono">Phiên ${guide.guide_id}</span>
-                <span class="text-xs text-slate-400 font-mono">${guide.created_at || ''}</span>
+                <span class="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-bold uppercase font-mono">Phiên ${esc(guide.guide_id)}</span>
+                <span class="text-xs text-slate-400 font-mono">${esc(guide.created_at || '')}</span>
               </div>
-              <h3 class="text-base font-bold text-slate-900 mt-1">${guideTitle}</h3>
-              ${guideSummary ? `<p class="text-xs text-slate-500 mt-1 max-w-3xl">${guideSummary}</p>` : ''}
+              <h3 class="text-base font-bold text-slate-900 mt-1">${esc(guideTitle)}</h3>
+              ${guideSummary ? `<p class="text-xs text-slate-500 mt-1 max-w-3xl">${esc(guideSummary)}</p>` : ''}
             </div>
-            <button onclick="deleteGuide('${guide.guide_id}')" class="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shrink-0">
-              <i data-lucide="trash-2" class="w-3.5 h-3.5 text-rose-600"></i> Xóa Vĩnh Viễn Phiên Này
-            </button>
+            <div class="flex items-center gap-2 shrink-0">
+              <a href="/api/guides/${encodeURIComponent(guide.guide_id)}/download-zip" class="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-xs">
+                <i data-lucide="package" class="w-3.5 h-3.5 text-emerald-400"></i> Tải Trọn Bộ (.ZIP)
+              </a>
+              <button onclick="deleteGuide('${esc(guide.guide_id)}')" class="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer">
+                <i data-lucide="trash-2" class="w-3.5 h-3.5 text-rose-600"></i> Xóa Phiên
+              </button>
+            </div>
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1874,21 +2042,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <div class="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
                 <i data-lucide="target" class="w-3.5 h-3.5 text-rose-600"></i> Yêu Cầu Mục Tiêu (Goal)
               </div>
-              <p class="text-xs font-semibold text-slate-800">${guide.user_goal || guide.title}</p>
+              <p class="text-xs font-semibold text-slate-800">${esc(guide.user_goal || guide.title)}</p>
             </div>
 
             <div class="p-3 bg-amber-50/70 border border-amber-200 rounded-xl space-y-1">
               <div class="text-[11px] font-bold text-amber-800 uppercase tracking-wider flex items-center gap-1.5">
                 <i data-lucide="file-edit" class="w-3.5 h-3.5 text-amber-600"></i> Ghi Chú & Chỉ Đạo Nghiệp Vụ
               </div>
-              <p class="text-xs text-amber-950 font-medium">${guide.user_notes ? guide.user_notes : '<span class="text-amber-700/60 italic font-normal">Không có ghi chú thêm</span>'}</p>
+              <p class="text-xs text-amber-950 font-medium">${guide.user_notes ? esc(guide.user_notes) : '<span class="text-amber-700/60 italic font-normal">Không có ghi chú thêm</span>'}</p>
             </div>
           </div>
 
           <div class="flex flex-wrap items-center justify-between text-xs text-slate-500 pt-1">
             <div class="flex items-center gap-1.5">
               <i data-lucide="globe" class="w-3.5 h-3.5 text-slate-400"></i>
-              <span>Hệ thống: <a href="${guide.target_url}" target="_blank" class="text-rose-600 hover:underline font-mono font-semibold">${guide.target_url}</a></span>
+              <span>Hệ thống: <a href="${esc(guide.target_url)}" target="_blank" class="text-rose-600 hover:underline font-mono font-semibold">${esc(guide.target_url)}</a></span>
             </div>
             <div class="flex items-center gap-1.5">
               <i data-lucide="list-ordered" class="w-3.5 h-3.5 text-slate-400"></i>
@@ -2147,7 +2315,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       statusSpan.innerText = 'Đang tổng hợp giọng nói...';
       try {
-        const url = `/api/tts/preview?engine=${encodeURIComponent(engine)}&voice=${encodeURIComponent(voice)}&lang=vi&_t=${Date.now()}`;
+        const url = `/api/tts/preview?engine=${encodeURIComponent(engine)}&voice=${encodeURIComponent(voice)}&lang=vi&text=${encodeURIComponent(text)}&_t=${Date.now()}`;
         audioEl.src = url;
         audioEl.classList.remove('hidden');
         await audioEl.play();
@@ -2158,7 +2326,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
-    // Dev Survey
+    // Dev Survey & JSON Scenario Runner
     async function runDevSurvey() {
       const url = document.getElementById('dev-survey-url').value.trim();
       if (!url) return;
@@ -2171,18 +2339,68 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         });
         const data = await res.json();
         if (data.overview_url) {
-          document.getElementById('dev-recon-img-wrapper').innerHTML = `<img src="${data.overview_url}" class="max-w-full max-h-full object-contain" />`;
+          document.getElementById('dev-recon-img-wrapper').innerHTML = `<img src="${esc(data.overview_url)}" class="max-w-full max-h-full object-contain" />`;
         }
         const tbody = document.getElementById('dev-table-body');
         tbody.innerHTML = '';
         (data.discovered_elements || []).forEach(el => {
           const tr = document.createElement('tr');
-          tr.innerHTML = `<td class="p-2 text-rose-600 font-bold">@${el.index}</td><td class="p-2">${el.tag}</td><td class="p-2 max-w-[140px] truncate">${el.text || el.placeholder || '-'}</td><td class="p-2 text-[10px] text-slate-400">${el.selector}</td>`;
+          tr.innerHTML = `<td class="p-2 text-rose-600 font-bold">@${esc(el.index)}</td><td class="p-2">${esc(el.tag)}</td><td class="p-2 max-w-[140px] truncate">${esc(el.text || el.placeholder || '-')}</td><td class="p-2 text-[10px] text-slate-400">${esc(el.selector)}</td>`;
           tbody.appendChild(tr);
         });
         hideStatus();
       } catch (e) {
         alert(e);
+        hideStatus();
+      }
+    }
+
+    let cachedDevExamples = [];
+    async function loadDevExamples() {
+      try {
+        const res = await fetch('/api/examples');
+        cachedDevExamples = await res.json();
+        const box = document.getElementById('dev-example-btns');
+        if (!box || !cachedDevExamples.length) return;
+        box.innerHTML = cachedDevExamples.map((ex, i) =>
+          `<button onclick="selectDevExample(${i})" class="px-2.5 py-1 bg-slate-100 hover:bg-rose-50 hover:text-rose-700 border border-slate-200 rounded-lg text-xs font-mono transition cursor-pointer">${esc(ex.filename)}</button>`
+        ).join('');
+      } catch (e) {}
+    }
+
+    function selectDevExample(idx) {
+      const ex = cachedDevExamples[idx];
+      if (ex && ex.data) {
+        document.getElementById('dev-scenario-json').value = JSON.stringify(ex.data, null, 2);
+      }
+    }
+
+    async function runDevScenario() {
+      const raw = document.getElementById('dev-scenario-json').value.trim();
+      if (!raw) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (e) {
+        alert('JSON kịch bản không hợp lệ: ' + e.message);
+        return;
+      }
+      showStatus('Đang thực thi kịch bản JSON tùy chỉnh...', true, []);
+      try {
+        const res = await fetch('/api/run-scenario', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(parsed)
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          alert(err.detail || 'Lỗi khởi chạy kịch bản');
+          hideStatus();
+          return;
+        }
+        pollStatus();
+      } catch (e) {
+        alert('Lỗi: ' + e);
         hideStatus();
       }
     }
@@ -2233,10 +2451,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       try {
         const res = await fetch('/api/settings');
         const st = await res.json();
-        
-        // 1. API Key từ .env hoặc localStorage
-        const savedKey = st.gemini_api_key || localStorage.getItem('gemini_api_key') || '';
-        document.getElementById('cfg-gemini-key').value = savedKey;
+
+        // 1. API Key che bảo mật (không bao giờ lưu cleartext vào localStorage)
+        localStorage.removeItem('gemini_api_key');
+        const keyInput = document.getElementById('cfg-gemini-key');
+        keyInput.value = '';
+        keyInput.placeholder = st.gemini_api_key_set
+          ? `Đã lưu an toàn: ${st.gemini_api_key_masked} (nhập mới nếu muốn đổi)`
+          : 'AIzaSy...';
+
         if (st.env_file_path) {
           document.getElementById('cfg-env-path').innerText = '📁 ' + st.env_file_path;
         }
@@ -2252,10 +2475,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         // Cập nhật Badge trên Tab 1 Auto Pilot
         const badge = document.getElementById('auto-api-badge');
         const bText = document.getElementById('auto-api-text');
-        if (savedKey && savedKey !== 'your_gemini_api_key_here') {
+        if (st.gemini_api_key_set) {
           badge.className = "px-2 py-0.5 rounded font-bold bg-emerald-100 text-emerald-800 border border-emerald-200";
-          badge.innerText = "🔑 Gemini API Key: Đã lưu (.env)";
-          bText.innerText = "Đã lưu vĩnh viễn trên tệp .env";
+          badge.innerText = `🔑 Gemini API Key: ${st.gemini_api_key_masked}`;
+          bText.innerText = "Đã bảo mật trên tệp .env máy chủ";
         } else {
           badge.className = "px-2 py-0.5 rounded font-bold bg-amber-100 text-amber-800 border border-amber-200";
           badge.innerText = "⚠️ Chưa có API Key (Đang dùng Smart Offline)";
@@ -2271,8 +2494,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (st.tts_voice_en) document.getElementById('cfg-voice-en').value = st.tts_voice_en;
 
         // 3. Spotlight
-        document.getElementById('cfg-spotlight').value = st.spotlight_opacity || 0.35;
-        document.getElementById('cfg-spotlight-val').innerText = Math.round((st.spotlight_opacity || 0.35) * 100) + '%';
+        const opVal = (st.spotlight_opacity !== undefined && st.spotlight_opacity !== null) ? st.spotlight_opacity : 0.35;
+        document.getElementById('cfg-spotlight').value = opVal;
+        document.getElementById('cfg-spotlight-val').innerText = Math.round(opVal * 100) + '%';
       } catch (e) {}
     }
 
@@ -2285,12 +2509,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const vEn = document.getElementById('cfg-voice-en').value;
       const op = parseFloat(document.getElementById('cfg-spotlight').value);
 
-      if (key) {
-        localStorage.setItem('gemini_api_key', key);
-      }
-
       const payload = {
-        gemini_api_key: key,
+        gemini_api_key: key || null,
         gemini_model: model,
         tts_engine_vi: engine,
         vieneu_voice: vVoice,

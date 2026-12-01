@@ -12,6 +12,7 @@ from rich.console import Console
 
 from config.settings import settings
 from src.ai.schemas import RecordedAction, BoundingBox
+from src.browser.base import launch_browser, safe_screenshot, sanitize_action_input
 
 console = Console()
 
@@ -25,59 +26,31 @@ class InteractiveRecorder:
         self.recorded_actions: List[RecordedAction] = []
         self.is_recording = False
         self._step_counter = 0
+        self._run_tag = ""
 
-    async def _safe_screenshot(self, page: Page, path: str, max_retries: int = 4, delay: float = 1.0) -> bool:
-        """Chụp ảnh an toàn với cơ chế retry khi trang đang chuyển hướng"""
-        for attempt in range(max_retries):
-            try:
-                if page.is_closed():
-                    return False
-                await page.screenshot(path=path, timeout=5000)
-                return True
-            except Exception:
-                if attempt < max_retries - 1:
-                    try:
-                        await page.wait_for_load_state("domcontentloaded", timeout=4000)
-                    except Exception:
-                        pass
-                    await asyncio.sleep(delay * (attempt + 1))
-                else:
-                    try:
-                        await asyncio.sleep(1.5)
-                        await page.screenshot(path=path, timeout=8000)
-                        return True
-                    except Exception:
-                        return False
-        return False
+    async def _safe_screenshot(self, page: Page, path: str, max_retries: int = 4, delay: float = 0.8) -> bool:
+        return await safe_screenshot(page, path, max_retries=max_retries, delay=delay)
 
-    async def start_recording_session(self, initial_url: str = "https://learn.pythaverse.space") -> List[RecordedAction]:
+    async def start_recording_session(
+        self,
+        initial_url: str = "https://learn.pythaverse.space",
+        run_tag: str = "",
+    ) -> List[RecordedAction]:
         """
         Mở cửa sổ trình duyệt thực tế để người dùng thao tác tự do.
         Tự động ghi lại từng cú click và thay đổi ô nhập mà không cần cấu hình kỹ thuật.
         """
         self.recorded_actions = []
         self._step_counter = 0
+        self._run_tag = run_tag or f"rec_{int(time.time())}"
         self.is_recording = True
 
         console.print("\n[bold magenta]🎥 [Interactive Recorder][/bold magenta] Đang mở trình duyệt tương tác...")
         console.print("[dim]Hãy thao tác bình thường trên trang web. Hệ thống sẽ tự động ghi lại từng bước.[/dim]\n")
 
         async with async_playwright() as p:
-            # Mở trình duyệt có giao diện (headless=False)
-            channels = ["msedge", "chrome", None]
-            browser: Optional[Browser] = None
-            for ch in channels:
-                try:
-                    kwargs = {"headless": False}
-                    if ch:
-                        kwargs["channel"] = ch
-                    browser = await p.chromium.launch(**kwargs)
-                    break
-                except Exception:
-                    continue
-
-            if not browser:
-                raise RuntimeError("Không thể mở cửa sổ trình duyệt tương tác.")
+            # Kiểm tra GUI & mở trình duyệt có giao diện (headless=False)
+            browser = await launch_browser(p, headless=False)
 
             context = await browser.new_context(
                 viewport={"width": settings.viewport_width, "height": settings.viewport_height}
@@ -156,7 +129,7 @@ class InteractiveRecorder:
             await page.goto(initial_url, wait_until="domcontentloaded")
             await asyncio.sleep(1.0)
 
-            raw_path_init = str(self.output_raw_dir / f"step_{self._step_counter:02d}_raw.png")
+            raw_path_init = str(self.output_raw_dir / f"{self._run_tag}_step_{self._step_counter:02d}_raw.png")
             await self._safe_screenshot(page, raw_path_init)
             self.recorded_actions.append(
                 RecordedAction(
@@ -169,7 +142,8 @@ class InteractiveRecorder:
                     raw_screenshot_path=raw_path_init,
                     timestamp=time.time(),
                     page_title=await page.title() or "",
-                    page_url=page.url
+                    page_url=page.url,
+                    step_role="navigate",
                 )
             )
             console.print(f"✔️ Đã ghi nhận Bước 1: Mở {initial_url}")
@@ -194,20 +168,32 @@ class InteractiveRecorder:
             h=bbox_data["h"]
         ) if bbox_data else None
 
-        raw_path = str(self.output_raw_dir / f"step_{self._step_counter:02d}_raw.png")
+        raw_path = str(self.output_raw_dir / f"{self._run_tag}_step_{self._step_counter:02d}_raw.png")
         await self._safe_screenshot(page, raw_path)
+
+        act_type = event_data.get("action_type", "click")
+        sel = event_data.get("selector")
+        txt = event_data.get("text") or sel or "Phần tử"
+        sanitized_val, detected_role = sanitize_action_input(
+            action_type=act_type,
+            selector=sel,
+            label_or_text=txt,
+            value=event_data.get("value"),
+            page_url=page.url,
+        )
 
         action_rec = RecordedAction(
             step_number=self._step_counter,
-            action_type=event_data.get("action_type", "click"),
-            selector=event_data.get("selector"),
-            input_value=event_data.get("value"),
-            element_text=event_data.get("text") or event_data.get("selector") or "Phần tử",
+            action_type=act_type,
+            selector=sel,
+            input_value=sanitized_val,
+            element_text=txt,
             bounding_box=bbox,
             raw_screenshot_path=raw_path,
             timestamp=time.time(),
             page_title=await page.title() or "",
-            page_url=page.url
+            page_url=page.url,
+            step_role=detected_role,  # type: ignore
         )
         self.recorded_actions.append(action_rec)
         console.print(f"  📸 Đã tự động ghi nhận Bước {self._step_counter}: [{action_rec.action_type.upper()}] {action_rec.element_text}")

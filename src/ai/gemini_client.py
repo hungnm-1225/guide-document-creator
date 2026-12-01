@@ -2,15 +2,12 @@
 Gemini Multimodal AI Client
 Xử lý hình ảnh screenshot + log hành động để sinh ra nội dung hướng dẫn người dùng:
 - Model mặc định: gemini-3.5-flash-lite (Hạn ngạch cao nhất: 500 RPD miễn phí)
-- Structured JSON Output chuẩn Pydantic
+- Tự động chuyển sang model dự phòng ổn định khi model chính hết hạn ngạch ngày hoặc 404 Not Found
+- Structured JSON Output chuẩn Pydantic, hỗ trợ cả Sync và Async non-blocking cho FastAPI
 - Đồng thời sinh song ngữ Tiếng Việt (vi) và Tiếng Anh (en)
-- Xử lý Rate-limit: pacing + retry đúng thời gian server yêu cầu (không nuốt lỗi 429)
 - Fallback offline CÓ ĐÁNH DẤU (is_fallback) để giao diện báo rõ cho người dùng
-
-Hai vai trò chính:
-1. plan_flow(): Lượt 1 (Trinh Sát) — từ bản đồ trang thực tế + Mục tiêu + Ghi chú -> Kịch bản (FlowPlan)
-2. analyze_step(): Lượt 2 (Viết Hướng Dẫn) — ảnh + nội dung trang + mục đích bước trong Kịch bản -> nội dung song ngữ
 """
+import asyncio
 import os
 import json
 import time
@@ -46,6 +43,14 @@ except ImportError:
     except ImportError:
         legacy_genai = None
 
+# Chuỗi model dự phòng tự động khi model được chọn không khả dụng (404) hoặc hết quota ngày
+FALLBACK_MODEL_CHAIN = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+]
+
 
 class GeminiUnavailable(Exception):
     """Gemini không trả về kết quả hợp lệ sau khi đã thử lại"""
@@ -79,16 +84,20 @@ class GeminiAnalyzer:
     MAX_ATTEMPTS = 4
 
     def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
-        self.api_key = api_key or settings.gemini_api_key or os.getenv("GEMINI_API_KEY", "")
+        raw_key = api_key if api_key is not None else (settings.gemini_api_key or os.getenv("GEMINI_API_KEY", ""))
+        self.api_key = raw_key.strip()
+        if self.api_key == "your_gemini_api_key_here":
+            self.api_key = ""
         self.model_name = model_name or settings.gemini_model or "gemini-3.5-flash-lite"
         self.client = None
         self._last_request_time = 0.0
+        self._exhausted_models: set[str] = set()
         self.daily_quota_exhausted = False
         self.last_error: Optional[str] = None
         self._init_client()
 
     # ------------------------------------------------------------------
-    # Hạ tầng gọi API
+    # Hạ tầng gọi API & Tự động chuyển đổi Model dự phòng
     # ------------------------------------------------------------------
     def _wait_for_rate_limit(self, min_interval_seconds: float = 4.2):
         """Pacing Guard: giữ tối đa ~14 request/phút cho gói miễn phí 15 RPM"""
@@ -99,7 +108,7 @@ class GeminiAnalyzer:
 
     def _init_client(self):
         if not self.api_key:
-            console.print("[yellow]⚠️ Chưa thiết lập GEMINI_API_KEY. Nội dung sẽ dùng bộ dự phòng offline (chất lượng thấp).[/yellow]")
+            console.print("[yellow]⚠️ Chưa thiết lập GEMINI_API_KEY. Nội dung sẽ dùng bộ dự phòng offline.[/yellow]")
             return
         try:
             if GENAI_SDK_AVAILABLE:
@@ -111,6 +120,18 @@ class GeminiAnalyzer:
         except Exception as e:
             console.print(f"[yellow]⚠️ Không thể khởi tạo Gemini Client: {e}.[/yellow]")
             self.client = None
+
+    def _switch_to_fallback_model(self, reason: str) -> bool:
+        """Thử chuyển sang model kế tiếp trong chuỗi dự phòng nếu model hiện tại 404 hoặc hết quota ngày"""
+        self._exhausted_models.add(self.model_name)
+        for candidate in FALLBACK_MODEL_CHAIN:
+            if candidate not in self._exhausted_models:
+                old = self.model_name
+                self.model_name = candidate
+                console.print(f"[cyan]🔄 Tự động chuyển model Gemini: {old} ➔ {candidate} ({reason})[/cyan]")
+                return True
+        self.daily_quota_exhausted = True
+        return False
 
     @property
     def available(self) -> bool:
@@ -133,46 +154,75 @@ class GeminiAnalyzer:
 
     def _generate_json(self, prompt: str, image_path: Optional[str] = None, temperature: float = 0.3, label: str = "") -> Any:
         """
-        Gọi Gemini và parse JSON. Thử lại khi gặp 429 (chờ đúng số giây server yêu cầu)
-        hoặc JSON hỏng. Ném GeminiUnavailable nếu vẫn thất bại — KHÔNG tự âm thầm thay nội dung.
+        Gọi Gemini và parse JSON. Thử lại khi gặp 429 (chờ đúng số giây server yêu cầu),
+        tự động fallback model khi gặp 404 / hết hạn ngạch ngày.
+        Đóng file handle ảnh ngay sau khi đọc vào RAM để không khóa file trên đĩa.
         """
         if not self.available:
             raise GeminiUnavailable(self.last_error or "Gemini chưa sẵn sàng (thiếu API key hoặc đã hết hạn ngạch ngày)")
 
         contents: List[Any] = [prompt]
         if image_path and Path(image_path).exists():
-            contents.append(Image.open(image_path))
+            try:
+                with Image.open(image_path) as im:
+                    contents.append(im.convert("RGB"))
+            except Exception as e:
+                console.print(f"[yellow]⚠️ Không đọc được ảnh '{image_path}': {e}[/yellow]")
 
-        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+        attempt = 0
+        max_total_tries = self.MAX_ATTEMPTS + len(FALLBACK_MODEL_CHAIN)
+        while attempt < max_total_tries:
+            attempt += 1
             self._wait_for_rate_limit()
             try:
                 text = self._raw_generate(contents, temperature)
                 return json.loads(_clean_json_text(text))
             except json.JSONDecodeError as e:
                 self.last_error = f"JSON không hợp lệ: {e}"
-                console.print(f"[yellow]⚠️ [{label}] Gemini trả JSON hỏng (lần {attempt}/{self.MAX_ATTEMPTS}), thử lại...[/yellow]")
+                console.print(f"[yellow]⚠️ [{label}] Gemini trả JSON hỏng (lần {attempt}), thử lại...[/yellow]")
             except Exception as e:
                 err = str(e)
                 self.last_error = err[:300]
+                err_low = err.lower()
+
+                # Model không tồn tại hoặc chưa mở cho API key -> chuyển ngay sang model ổn định kế tiếp
+                if "404" in err or "not_found" in err_low or "not found" in err_low or "not supported" in err_low:
+                    if self._switch_to_fallback_model("model không khả dụng"):
+                        continue
+                    break
+
+                # API key không hợp lệ -> dừng ngay không retry vô ích
+                if "api_key_invalid" in err_low or "invalid api key" in err_low or "401" in err or "403" in err:
+                    self.daily_quota_exhausted = True
+                    console.print(f"[red]⛔ [{label}] API Key không hợp lệ hoặc bị từ chối quyền: {err[:160]}[/red]")
+                    break
+
                 if "429" in err or "RESOURCE_EXHAUSTED" in err:
-                    if "PerDay" in err or "per day" in err.lower():
-                        self.daily_quota_exhausted = True
-                        console.print(f"[red]⛔ [{label}] Đã hết hạn ngạch NGÀY của model {self.model_name}. Các bước còn lại sẽ dùng nội dung dự phòng.[/red]")
+                    if "perday" in err_low or "per day" in err_low:
+                        if self._switch_to_fallback_model("hết hạn ngạch ngày"):
+                            continue
+                        console.print(f"[red]⛔ [{label}] Đã hết hạn ngạch NGÀY của tất cả model dự phòng.[/red]")
                         break
                     m = re.search(r"retry in ([0-9.]+)", err, re.IGNORECASE) or re.search(r"retryDelay['\"]?:\s*['\"]?([0-9.]+)s", err)
-                    wait_sec = float(m.group(1)) + 2.0 if m else 15.0 * attempt
-                    console.print(f"[yellow]⏳ [{label}] Chạm giới hạn tốc độ, chờ {wait_sec:.1f}s (lần {attempt}/{self.MAX_ATTEMPTS})...[/yellow]")
+                    wait_sec = min(float(m.group(1)) + 2.0, 45.0) if m else 12.0 * min(attempt, 3)
+                    console.print(f"[yellow]⏳ [{label}] Chạm giới hạn tốc độ RPM, chờ {wait_sec:.1f}s...[/yellow]")
                     time.sleep(wait_sec)
                     self._last_request_time = time.time()
                 else:
-                    console.print(f"[yellow]⚠️ [{label}] Lỗi gọi Gemini: {err[:200]} (lần {attempt}/{self.MAX_ATTEMPTS})[/yellow]")
-                    time.sleep(3.0 * attempt)
+                    console.print(f"[yellow]⚠️ [{label}] Lỗi gọi Gemini: {err[:200]} (lần {attempt})[/yellow]")
+                    if attempt >= self.MAX_ATTEMPTS:
+                        break
+                    time.sleep(2.5 * attempt)
 
         raise GeminiUnavailable(self.last_error or "Gemini thất bại sau nhiều lần thử")
 
     # ------------------------------------------------------------------
     # LƯỢT 1: LẬP KỊCH BẢN TỪ BẢN ĐỒ TRINH SÁT
     # ------------------------------------------------------------------
+    async def aplan_flow(self, site_map: SiteKnowledgeMap, goal: str, user_notes: Optional[str]) -> FlowPlan:
+        """Phiên bản bất đồng bộ không làm nghẽn FastAPI event loop"""
+        return await asyncio.to_thread(self.plan_flow, site_map, goal, user_notes)
+
     def plan_flow(self, site_map: SiteKnowledgeMap, goal: str, user_notes: Optional[str]) -> FlowPlan:
         """Từ bản đồ trang đã đi thực tế + Mục tiêu + Ghi chú -> Kịch bản các bước cho Lượt 2"""
         features_payload = []
@@ -251,7 +301,7 @@ Chỉ trả về JSON hợp lệ theo mẫu:
         return self.fallback_flow_plan(site_map, goal)
 
     def fallback_flow_plan(self, site_map: SiteKnowledgeMap, goal: str) -> FlowPlan:
-        """Kịch bản dự phòng: đi tuần tự TOÀN BỘ chức năng đã trinh sát (không cắt bớt)"""
+        """Kịch bản dự phòng: đi tuần tự TOÀN BỘ chức năng đã trinh sát"""
         steps: List[FlowStep] = [FlowStep(
             click_path=[], kind="view_current",
             title_hint=site_map.default_landing_module or "Dashboard",
@@ -278,6 +328,28 @@ Chỉ trả về JSON hợp lệ theo mẫu:
     # ------------------------------------------------------------------
     # LƯỢT 2: VIẾT NỘI DUNG TỪNG BƯỚC
     # ------------------------------------------------------------------
+    async def aanalyze_step(
+        self,
+        action: RecordedAction,
+        total_steps: int = 1,
+        guide_context: Optional[str] = None,
+        user_notes: Optional[str] = None,
+        goal: Optional[str] = None,
+        prev_step_title: Optional[str] = None,
+        next_step_hint: Optional[str] = None,
+    ) -> StepAIAnalysis:
+        """Phiên bản bất đồng bộ không làm nghẽn FastAPI event loop"""
+        return await asyncio.to_thread(
+            self.analyze_step,
+            action,
+            total_steps,
+            guide_context,
+            user_notes,
+            goal,
+            prev_step_title,
+            next_step_hint,
+        )
+
     def analyze_step(
         self,
         action: RecordedAction,
@@ -324,10 +396,15 @@ Chỉ trả về JSON hợp lệ theo mẫu:
         prev_step_title: Optional[str],
         next_step_hint: Optional[str],
     ) -> str:
-        role = action.step_role or ("view" if action.action_type == "custom" else "click")
+        role = action.step_role or ("view" if action.action_type == "custom" else action.action_type)
         talking = "\n".join(f"   - {t}" for t in action.talking_points) or "   (không có — tự rút ra từ ảnh và nội dung trang)"
+        safe_val = action.input_value if action.input_value and not action.input_value.startswith("[REDACTED") else None
 
-        if role == "click":
+        if action.action_type == "fill":
+            role_rules = f"""LOẠI BƯỚC: [NHẬP DỮ LIỆU VÀO Ô TRƯỜNG] — người dùng nhập nội dung{f' "{safe_val}"' if safe_val else ''} vào ô tương tác.
+- description: 1-2 câu hướng dẫn nhấp vào ô và nhập nội dung phù hợp, nêu rõ ý nghĩa của trường này.
+- voiceover_script: 1-2 câu hướng dẫn tự nhiên (5-10 giây)."""
+        elif role == "click":
             role_rules = """LOẠI BƯỚC: [CLICK MỞ CHỨC NĂNG] — ảnh chụp TRƯỚC khi click, khung đỏ là mục cần bấm.
 - description: 1-2 câu: mục nằm ở đâu (menu bên trái / thanh trên ...), bấm vào để mở gì, dùng để làm gì.
 - voiceover_script: 1 câu ngắn (4-7 giây). Không giải thích chi tiết chức năng ở bước này (bước xem trang sau sẽ giải thích)."""
@@ -351,6 +428,7 @@ BỐI CẢNH TÀI LIỆU:
 - Vị trí: bước {action.step_number}/{total_steps}. Bước trước: "{prev_step_title or '—'}". Bước kế tiếp: "{next_step_hint or '—'}"
 
 THÔNG TIN BƯỚC NÀY:
+- Hành động: {action.action_type}{f' (giá trị nhập: "{safe_val}")' if safe_val else ''}
 - Phần tử / chức năng: "{action.element_text}"
 - Trang: "{action.page_title}" — {action.page_url}
 - Mục đích bước (từ Kịch bản): "{action.plan_purpose or ''}"
@@ -380,7 +458,7 @@ Chỉ trả về JSON hợp lệ:
   "slide_summary": {{"vi": "...", "en": "..."}},
   "voiceover_script": {{"vi": "...", "en": "..."}},
   "target_element_label": {{"vi": "...", "en": "..."}},
-  "tip": {{"vi": "...", "en": "..."}} hoặc null
+  "tip": {{"vi": "...", "en": "..."}}
 }}
 """
 
@@ -416,37 +494,56 @@ Chỉ trả về JSON hợp lệ:
                 "Đầu tiên, bạn mở trình duyệt và truy cập vào địa chỉ của hệ thống.",
                 "First, open your browser and go to the system's address.",
             )
-        if action.action_type == "fill" and any(k in sel_lower or k in txt_lower for k in ["pass", "mật khẩu", "pwd"]):
+        if action.action_type == "fill" and (
+            action.input_value == "[REDACTED_PASSWORD]"
+            or any(k in sel_lower or k in txt_lower for k in ("pass", "mật khẩu", "mat khau", "pwd"))
+        ):
             return mk(
                 "Nhập mật khẩu", "Enter Your Password",
-                "Nhập mật khẩu của bạn vào ô Mật khẩu.", "Type your password into the Password field.",
-                "Nhập mật khẩu.", "Enter your password.",
-                "Tiếp đến, nhập mật khẩu của bạn vào ô Mật khẩu.", "Then type your password into the password field.",
+                "Nhập mật khẩu bảo mật của bạn vào ô Mật khẩu.",
+                "Type your password into the Password field.",
+                "Nhập mật khẩu của bạn.", "Enter your password.",
+                "Tiếp đến, nhập mật khẩu của bạn vào ô Mật khẩu.",
+                "Then type your password into the password field.",
             )
         if action.action_type == "fill":
             return mk(
                 "Nhập tên tài khoản hoặc email", "Enter Username or Email",
-                "Nhập tên tài khoản hoặc địa chỉ email của bạn vào ô đăng nhập.", "Type your username or email address into the login field.",
+                "Nhập tên tài khoản hoặc địa chỉ email của bạn vào ô đăng nhập.",
+                "Type your username or email address into the login field.",
                 "Nhập tên tài khoản hoặc email.", "Enter your username or email.",
-                "Tại cổng đăng nhập, bạn nhập tên tài khoản hoặc email vào ô đầu tiên.", "On the sign-in page, type your username or email into the first field.",
+                "Tại cổng đăng nhập, bạn nhập tên tài khoản hoặc email vào ô đầu tiên.",
+                "On the sign-in page, type your username or email into the first field.",
             )
-        if "submit" in sel_lower:
+        if any(k in txt_lower for k in ("tiếp tục", "next", "continue")):
+            return mk(
+                "Tiếp tục bước xác thực", "Continue to Next Step",
+                "Nhấn nút 'Tiếp tục' để chuyển sang bước nhập mật khẩu xác thực.",
+                "Click 'Continue' to proceed to the password verification step.",
+                "Nhấn nút Tiếp tục.", "Click Continue.",
+                "Bạn nhấn nút Tiếp tục để chuyển sang bước nhập mật khẩu.",
+                "Click Continue to proceed to password entry.",
+            )
+        if "submit" in sel_lower or any(k in txt_lower for k in ("nút đăng nhập", "sign in", "login")):
             return mk(
                 "Xác nhận đăng nhập", "Confirm Sign-in",
-                "Nhấn nút đăng nhập trên biểu mẫu để xác thực và vào hệ thống.", "Click the sign-in button on the form to authenticate and enter the system.",
+                "Nhấn nút đăng nhập trên biểu mẫu để xác thực và truy cập vào hệ thống.",
+                "Click the sign-in button on the form to authenticate and enter the system.",
                 "Nhấn nút đăng nhập để vào hệ thống.", "Click sign in to enter the system.",
                 "Sau đó, nhấn nút đăng nhập để vào hệ thống.", "Then click the sign-in button to enter the system.",
             )
         return mk(
             "Mở trang đăng nhập", "Open the Sign-in Page",
-            "Nhấn nút 'Log in' ở góc trên bên phải trang chủ để chuyển sang cổng đăng nhập.", "Click the 'Log in' button at the top right of the home page to open the sign-in portal.",
-            "Nhấn 'Log in' để mở cổng đăng nhập.", "Click 'Log in' to open the sign-in portal.",
-            "Trên trang chủ, bạn nhấn nút Log in ở góc trên bên phải.", "On the home page, click the Log in button at the top right.",
+            "Nhấn nút đăng nhập ở góc trên trang chủ để chuyển sang cổng xác thực tài khoản.",
+            "Click the sign-in button on the home page to open the authentication portal.",
+            "Nhấn nút đăng nhập để mở cổng xác thực.", "Click sign in to open the authentication portal.",
+            "Trên trang chủ, bạn nhấn vào nút đăng nhập để mở cổng xác thực.",
+            "On the home page, click the sign-in button to open the portal.",
         )
 
     def _smart_offline_step_analysis(self, action: RecordedAction, total_steps: int, user_notes: Optional[str] = None) -> StepAIAnalysis:
         """
-        Dự phòng khi Gemini không khả dụng. Dựa trên Kịch bản + nội dung trang thật thay vì câu mẫu chung chung.
+        Dự phòng khi Gemini không khả dụng. Xử lý chuẩn từng loại thao tác (fill, click, expand, view).
         Luôn đánh dấu is_fallback=True để giao diện cảnh báo người dùng.
         """
         auth = self._auth_step_content(action)
@@ -454,15 +551,24 @@ Chỉ trả về JSON hợp lệ:
             return auth
 
         name = (action.element_text or action.selector or "chức năng").strip()
-        role = action.step_role or ("view" if action.action_type == "custom" else "click")
+        role = action.step_role or ("view" if action.action_type == "custom" else action.action_type)
         purpose = (action.plan_purpose or "").strip()
         points = [p for p in action.talking_points if p][:5]
+        safe_val = action.input_value if action.input_value and not action.input_value.startswith("[REDACTED") else None
 
-        if role == "click":
-            t_vi, t_en = f"Mở mục '{name}'", f"Open '{name}'"
-            d_vi = f"Nhấp vào mục '{name}' trên thanh điều hướng." + (f" {purpose}" if purpose else "")
-            d_en = f"Click '{name}' in the navigation menu."
-            v_vi, v_en = f"Bạn nhấn vào mục {name} trên thanh điều hướng.", f"Click {name} in the navigation menu."
+        if action.action_type == "fill":
+            val_desc_vi = f" nội dung '{safe_val}'" if safe_val else " thông tin cần thiết"
+            val_desc_en = f" '{safe_val}'" if safe_val else " the required information"
+            t_vi, t_en = f"Nhập thông tin: {name[:40]}", f"Enter Input: {name[:40]}"
+            d_vi = f"Nhấp vào trường '{name}' và nhập{val_desc_vi}."
+            d_en = f"Click the '{name}' field and type{val_desc_en}."
+            v_vi = f"Bạn nhấp vào ô {name} và nhập{val_desc_vi}."
+            v_en = f"Click the {name} field and enter{val_desc_en}."
+        elif role == "click":
+            t_vi, t_en = f"Chọn '{name}'", f"Click '{name}'"
+            d_vi = f"Nhấp vào '{name}' trên giao diện." + (f" {purpose}" if purpose else "")
+            d_en = f"Click '{name}' on the interface."
+            v_vi, v_en = f"Bạn nhấn vào mục {name}.", f"Click {name}."
         elif role == "expand":
             subs = (action.page_context or "").replace("Menu con:", "").strip()
             t_vi, t_en = f"Nhóm menu '{name}'", f"The '{name}' Menu Group"
@@ -491,6 +597,9 @@ Chỉ trả về JSON hợp lệ:
     # ------------------------------------------------------------------
     # Lập kế hoạch cho chế độ kịch bản JSON (run_autonomous_guide / CLI)
     # ------------------------------------------------------------------
+    async def aplan_steps_from_recon(self, recon: ReconReport, user_goal: str) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(self.plan_steps_from_recon, recon, user_goal)
+
     def plan_steps_from_recon(self, recon: ReconReport, user_goal: str) -> List[Dict[str, Any]]:
         """Dựa trên khảo sát thực tế (ReconReport) và mục tiêu, lập danh sách thao tác cụ thể"""
         prompt = f"""
